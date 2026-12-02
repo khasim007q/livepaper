@@ -85,6 +85,12 @@ fn open_reader(path: &Path, manager: Option<&IMFDXGIDeviceManager>) -> windows::
         }
         // Lets MF insert a converter/scaler when the decoder's output differs from what we ask.
         attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+        if manager.is_some() {
+            // Hardware decoders queue fewer frames in low-latency mode (about 15 MB less
+            // at 1080p) and still output B-frame content in display order. Not on the CPU
+            // path: Windows' software decoder then loses the last frames of each loop.
+            attrs.SetUINT32(&MF_LOW_LATENCY, 1)?;
+        }
         let url = HSTRING::from(path.as_os_str());
         let r = MFCreateSourceReaderFromURL(PCWSTR(url.as_ptr()), &attrs)?;
         r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
@@ -326,6 +332,92 @@ pub(crate) mod tests {
             pts.push(f.pts_us);
         }
         pts
+    }
+
+    /// A clip with B-frames (stored out of display order), written by Windows'
+    /// software H.264 encoder in Main profile.
+    fn bframe_fixture() -> PathBuf {
+        let path = test_dir().join("bframes.mp4");
+        let (w, h) = (320u32, 180u32);
+        let vt = |sub: &GUID| unsafe {
+            let t = MFCreateMediaType().unwrap();
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).unwrap();
+            t.SetGUID(&MF_MT_SUBTYPE, sub).unwrap();
+            t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).unwrap();
+            t.SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | h as u64).unwrap();
+            t.SetUINT64(&MF_MT_FRAME_RATE, (30u64 << 32) | 1).unwrap();
+            t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1).unwrap();
+            t
+        };
+        unsafe {
+            let mut a = None;
+            MFCreateAttributes(&mut a, 2).unwrap();
+            let a = a.unwrap();
+            a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0).unwrap();
+            a.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4).unwrap();
+            let url = HSTRING::from(path.as_os_str());
+            let wr = MFCreateSinkWriterFromURL(PCWSTR(url.as_ptr()), None, &a).unwrap();
+            let out = vt(&MFVideoFormat_H264);
+            out.SetUINT32(&MF_MT_AVG_BITRATE, 1_000_000).unwrap();
+            out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32).unwrap();
+            let s = wr.AddStream(&out).unwrap();
+            let inp = vt(&MFVideoFormat_RGB32);
+            inp.SetUINT32(&MF_MT_DEFAULT_STRIDE, w * 4).unwrap();
+            let mut p = None;
+            MFCreateAttributes(&mut p, 1).unwrap();
+            let p = p.unwrap();
+            p.SetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount, 2).unwrap();
+            wr.SetInputMediaType(s, &inp, &p).unwrap();
+            wr.BeginWriting().unwrap();
+            let len = (w * h * 4) as usize;
+            for i in 0..60u32 {
+                let buf = MFCreateMemoryBuffer(len as u32).unwrap();
+                let mut q = std::ptr::null_mut();
+                buf.Lock(&mut q, None, None).unwrap();
+                for (k, px) in std::slice::from_raw_parts_mut(q, len).chunks_mut(4).enumerate() {
+                    let (x, y) = (k as u32 % w, k as u32 / w);
+                    px.copy_from_slice(&[((x + i * 7) & 255) as u8, ((y + i * 3) & 255) as u8, ((x ^ y) & 255) as u8, 255]);
+                }
+                buf.Unlock().unwrap();
+                buf.SetCurrentLength(len as u32).unwrap();
+                let smp = MFCreateSample().unwrap();
+                smp.AddBuffer(&buf).unwrap();
+                smp.SetSampleTime(i as i64 * 333_333).unwrap();
+                smp.SetSampleDuration(333_333).unwrap();
+                wr.WriteSample(s, &smp).unwrap();
+            }
+            wr.Finalize().unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn b_frames_decode_in_display_order() {
+        let _mf = MfRuntime::start().unwrap();
+        let file = bframe_fixture();
+        // The file really is out of order (otherwise this test proves nothing).
+        let reader = open_reader(&file, None).unwrap();
+        unsafe { reader.SetCurrentMediaType(VIDEO, None, &reader.GetNativeMediaType(VIDEO, 0).unwrap()).unwrap() };
+        let (mut back, mut last) = (0, -1i64);
+        loop {
+            let (mut f, mut ts, mut s) = (0u32, 0i64, None);
+            unsafe { reader.ReadSample(VIDEO, 0, None, Some(&mut f), Some(&mut ts), Some(&mut s)).unwrap() };
+            if f & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                break;
+            }
+            if s.is_some() {
+                back += (ts < last) as u32;
+                last = ts;
+            }
+        }
+        assert!(back > 0, "fixture has no B-frames");
+        let gpu = primary_gpu();
+        for force_software in [false, true] {
+            let mut d = Decoder::open(&file, &gpu, (1920, 1080), force_software).unwrap();
+            let pts = read_all(&mut d);
+            assert_eq!(pts.len(), 60, "{:?}", d.path());
+            assert!(pts.windows(2).all(|p| p[0] < p[1]), "{:?} out of order: {pts:?}", d.path());
+        }
     }
 
     #[test]

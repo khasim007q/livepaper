@@ -35,17 +35,38 @@ monitor, and on this machine one always did:
 | CPU < 1 % of the machine while playing | 0.24 % (953 ms of CPU in 20 s; 4.8 % of one core). The telemetry run shows 0.2 %. | **Met** |
 | Frames shown per second = video fps | 30.0 per second on the 200 Hz monitor, 0 dropped in 5 minutes (2,999 samples) | **Met** |
 | GPU in low single digits (ours + our share of dwm) | 2.8 % total: Livepaper process 2.3 % (Video Decode 1.6 %, 3D 0.7 %), compositor 0.5 % | **Met** |
-| Working set < 60 MB while playing | **91 MB** on average, 99 MB peak, without the recorder (100 MB with it) | **Missed** |
+| Working set < 60 MB while playing | **15–17 MB** total working set, 7–9 MB private (Task Manager's Memory column), sampled every 15 s for 2 minutes after the fix below. Before it: 91 MB. | **Met** (after the fix) |
 | Lower after a pause trim | 76–87 MB right after pausing, **1 MB** after the 60 s trim | **Met** |
 | 0 % CPU with no wake-ups while paused | Tray app, paused: 16 ms of CPU in 60 s, and 16 ms in each later 60 s. All Livepaper threads (UI and playback) used 0 ms. Over 180 s, one unnamed pool thread (OS or driver) used one 15.6 ms scheduler tick. Covered by a maximized window: 0 ms in 30 s. | **Met for our threads**; residual OS/driver tick noted |
 | Resume within 100 ms | Not measured with a timer. | Your check 4/6 (by eye) |
 | One ↔ two monitors within 2 s | Not measured: the secondary monitor was off. | Your checks 9–10 |
 
-**Why the working set is above target:** the GPU path keeps a D3D11 device, the NVIDIA user-mode
-driver and the hardware decoder's surface pool resident. The tray app idles at about 15 MB
-when nothing is assigned, so most of the 91 MB comes from the device and decoder. Cutting it
-further means fewer decoder surfaces, or sharing one device across monitors on the same GPU
-(it already does that). It was left as a measured miss rather than tuned without data.
+**Memory fix (after the first measurement).** A stage-by-stage probe showed where the 91 MB
+went:
+
+| Stage | Working set added |
+|---|---|
+| Creating the GPU device | about 34 MB, mostly shared NVIDIA driver DLL pages |
+| Opening the hardware decoder | about 28 MB |
+| The first second of playback | about 25 MB |
+
+Nearly all of it was touched once during setup and never again. Windows only reclaims those
+pages under memory pressure, so they stayed counted. Two changes:
+
+1. **Low-latency hardware decoding** (`MF_LOW_LATENCY`). The decoder queues fewer frames, so
+   the steady state drops from 94 MB to 79 MB before any trim. B-frame content still decodes
+   in display order (test `b_frames_decode_in_display_order`).
+   - Low-latency mode is **not** used on the CPU path. There, Windows' software decoder
+     loses the last frames of each loop in that mode.
+2. **One working-set trim, 5 s after playback is set up** (start, file change, display
+   change). Afterwards only the pages playback actually uses come back: 15–17 MB.
+   - Playback stays at 30 frames/s, 0 dropped in 2 minutes.
+   - CPU use is unchanged within noise: 1.8 s vs 1.5 s of CPU per 100 s.
+
+The real tray app, measured covered and paused, now holds 3–4 MB; before the fix it held
+84–87 MB. The playing numbers come from a probe running the same playback thread, because a
+maximized window always covers monitor 1 here, so the tray app pauses. Please confirm in
+Task Manager with the desktop visible (your check 2).
 
 The analyzer found one spike, at 0.00–0.25 s: Video Decode at 3.0 %, from the keyframe,
 a bitrate burst and the loop seam. The three hard cuts are marked as scene changes, but
@@ -63,7 +84,9 @@ none of them raised GPU use above the spike threshold.
 | `software`: CPU decode, GPU presents | 29.9 | 1 | 1.7 % | 3.6 % | **306 MB** | CPU decode in 149/149 samples |
 | `warp`: CPU decode and CPU rendering (no usable GPU) | 29.9 | 6 | 6.9 % | 0 % | **302 MB** | CPU decode + WARP in 149/149 samples |
 
-\* Without the recorder. The other rows include it, which adds about 8 MB.
+\* Without the recorder. The other rows include it, which adds about 8 MB. All rows were
+measured before the memory fix in section 2. After it, the hardware path settles at 15–17 MB;
+the CPU path was not re-measured.
 
 All three fallbacks play smoothly and report themselves. The CPU-decoding tooltip line and the
 one-time notification follow the recorded flags; those are covered by unit tests and are
@@ -103,16 +126,20 @@ watched. The builder had no screen access, so nothing was checked by eye.
 
 ## 5. Your checks
 
-These need you at the machine. Build once with `cargo build --release`, then run
-`target\release\livepaper.exe` (the build output folder in this project). For each, the
-expected result is in bold. If one fails, note what you saw.
+These need you at the machine. Install with `.\install.ps1` in the project folder. It builds
+the exe, installs it to `%LOCALAPPDATA%\Programs\Livepaper`, creates a desktop shortcut, asks
+whether to start with Windows, and starts Livepaper. `.\install.ps1 -Uninstall` removes it
+and keeps your settings. For each check, the expected result is in bold. If one fails, note
+what you saw.
 
 1. **Tray and menu.** Hover the tray icon (it may be in the overflow ˄ area). Right-click it.
    **The menu lists only the monitors that are on, "Same file on all monitors…" appears only
    with two monitors, and Win+B → arrow keys → Enter (or the Menu key) opens and operates it.
    Narrator reads every item.**
 2. **Choose a video** for Monitor 1. **It plays behind the desktop icons.** Switch Fill/Fit.
-   **The change shows immediately.**
+   **The change shows immediately.** Press Win+D so the desktop is visible, wait 10 s, and
+   look at Livepaper in Task Manager (Details tab or Processes): **Memory under 60 MB**
+   (expected about 10–20 MB for a 1080p video).
 3. **Choose a GIF.** **A "Converting GIF to video…" notification appears, then it plays.**
 4. **Left-click the icon.** **Playback pauses; left-click again resumes.** The tooltip says
    "Livepaper — paused" / "playing on 1 monitor".
