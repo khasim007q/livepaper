@@ -2,7 +2,7 @@
 
 use crate::platform::windows::monitors::{AdapterId, MonitorInfo};
 use livepaper_core::config::{Config, FitMode};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 /// What each GPU's playback thread should show. Monitors without a file are left
@@ -17,12 +17,30 @@ pub fn plan_assignments(monitors: &[MonitorInfo], cfg: &Config) -> BTreeMap<Adap
     plan
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadAction {
+    Spawn(AdapterId),
+    Assign(AdapterId),
+    Quit(AdapterId),
+}
+
+/// Turns running playback threads into the planned ones: quit threads whose GPU
+/// has nothing to play (first, so an idle GPU is released), spawn the missing
+/// ones, then hand every planned thread its assignments.
+pub fn diff_threads<T>(running: &BTreeSet<AdapterId>, planned: &BTreeMap<AdapterId, T>) -> Vec<ThreadAction> {
+    let quit = running.iter().filter(|a| !planned.contains_key(a)).map(|a| ThreadAction::Quit(*a));
+    let spawn = planned.keys().filter(|a| !running.contains(a)).map(|a| ThreadAction::Spawn(*a));
+    let assign = planned.keys().map(|a| ThreadAction::Assign(*a));
+    quit.chain(spawn).chain(assign).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::platform::windows::monitors::{AdapterId, MonitorInfo};
     use livepaper_core::config::{Config, FitMode, MonitorConfig};
     use livepaper_core::geometry::Rect;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
 
     fn mon(id: &str, number: u32, adapter: i64) -> MonitorInfo {
@@ -68,5 +86,57 @@ mod tests {
         let seven: Vec<(&str, FitMode)> = plan[&AdapterId(7)].iter().map(|(m, _, f)| (m.id.as_str(), *f)).collect();
         assert_eq!(seven, vec![("a", FitMode::Fill), ("b", FitMode::Fit)]);
         assert_eq!(plan[&AdapterId(9)].len(), 1);
+    }
+
+    fn planned(ids: &[i64]) -> BTreeMap<AdapterId, Vec<(MonitorInfo, PathBuf, FitMode)>> {
+        ids.iter().map(|a| (AdapterId(*a), vec![(mon("m", 1, *a), PathBuf::from("x.mp4"), FitMode::Fill)])).collect()
+    }
+
+    fn running(ids: &[i64]) -> BTreeSet<AdapterId> {
+        ids.iter().map(|a| AdapterId(*a)).collect()
+    }
+
+    #[test]
+    fn reconcile_two_to_one_quits_nothing_when_same_adapter() {
+        assert_eq!(diff_threads(&running(&[1]), &planned(&[1])), vec![ThreadAction::Assign(AdapterId(1))]);
+    }
+
+    #[test]
+    fn reconcile_gpu_disappears() {
+        assert_eq!(diff_threads(&running(&[1, 2]), &planned(&[1])), vec![ThreadAction::Quit(AdapterId(2)), ThreadAction::Assign(AdapterId(1))]);
+    }
+
+    #[test]
+    fn reconcile_new_gpu() {
+        assert_eq!(diff_threads(&running(&[]), &planned(&[1])), vec![ThreadAction::Spawn(AdapterId(1)), ThreadAction::Assign(AdapterId(1))]);
+    }
+
+    #[test]
+    fn reconcile_orders_groups_and_adapters() {
+        assert_eq!(
+            diff_threads(&running(&[5, 3, 1]), &planned(&[4, 2, 1])),
+            vec![
+                ThreadAction::Quit(AdapterId(3)),
+                ThreadAction::Quit(AdapterId(5)),
+                ThreadAction::Spawn(AdapterId(2)),
+                ThreadAction::Spawn(AdapterId(4)),
+                ThreadAction::Assign(AdapterId(1)),
+                ThreadAction::Assign(AdapterId(2)),
+                ThreadAction::Assign(AdapterId(4)),
+            ]
+        );
+    }
+
+    #[test]
+    fn reconcile_returning_monitor_keeps_config() {
+        let ms = [mon("a", 1, 7)];
+        let c = cfg(&[("a", Some("x.mp4"), FitMode::Fill), ("b", Some("y.mp4"), FitMode::Fit)]);
+        let plan = plan_assignments(&ms, &c);
+        assert_eq!(plan.values().map(Vec::len).sum::<usize>(), 1);
+        assert_eq!(c.monitors.len(), 2, "the absent monitor's entry is kept for when it returns");
+        // When it comes back, its saved file and fit resume.
+        let back = plan_assignments(&[mon("a", 1, 7), mon("b", 2, 7)], &c);
+        let b = back[&AdapterId(7)].iter().find(|(m, _, _)| m.id == "b").unwrap();
+        assert_eq!((b.1.clone(), b.2), (PathBuf::from("y.mp4"), FitMode::Fit));
     }
 }
