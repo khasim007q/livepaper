@@ -13,6 +13,19 @@ fn main() {
     use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW};
     use windows::core::w;
 
+    // Installer switches run without the tray and exit: 0 = done, 1 = failed, 2 = bad arguments.
+    match livepaper::cli::parse(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        Ok(livepaper::cli::Cli::Run) => {}
+        Ok(livepaper::cli::Cli::Autostart(on)) => {
+            let path = livepaper_core::paths::config_path();
+            let mut cfg = livepaper_core::config::Config::load(&path);
+            cfg.autostart = on;
+            let ok = livepaper::platform::windows::shell::set_autostart(on).is_ok() && cfg.save(&path).is_ok();
+            std::process::exit(if ok { 0 } else { 1 });
+        }
+        Err(_) => std::process::exit(2),
+    }
+
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
