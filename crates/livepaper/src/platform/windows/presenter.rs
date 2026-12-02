@@ -217,6 +217,14 @@ impl Presenter {
         Ok(rtv)
     }
 
+    /// Fills the whole target with one colour (RGBA, 0–1).
+    pub fn fill(&mut self, rgba: [f32; 4]) -> windows::core::Result<()> {
+        let bb = self.back_buffer()?;
+        let rtv = self.clear(&bb)?;
+        unsafe { self.context.ClearRenderTargetView(&rtv, &rgba) };
+        Ok(())
+    }
+
     /// Clears to black, then draws `frame` (whose visible size is `src_size`) placed by `fit`.
     pub fn draw(&mut self, frame: &DecodedFrame, src_size: (u32, u32), fit: FitMode) -> windows::core::Result<()> {
         let bb = self.back_buffer()?;
