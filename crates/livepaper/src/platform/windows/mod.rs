@@ -2,6 +2,7 @@ pub mod decoder;
 pub mod gif;
 pub mod gpu;
 pub mod monitors;
+pub mod presenter;
 
 /// True if `LIVEPAPER_FORCE` asks for this fallback (`software`, `warp` or `shader`),
 /// so fallback paths can be verified on any machine.
