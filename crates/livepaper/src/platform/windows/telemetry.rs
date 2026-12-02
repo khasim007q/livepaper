@@ -336,6 +336,8 @@ fn sample_loop(mut writer: Writer<BufWriter<File>>, header: Header, stats: Stats
         let wall_100ns = (t - last_t).as_nanos() as f64 / 100.0;
         let cpu_pct = if wall_100ns > 0.0 { (cpu.saturating_sub(last_cpu)) as f64 / wall_100ns / cpus * 100.0 } else { 0.0 };
         (last_cpu, last_t) = (cpu, t);
+        // One timestamp per tick, so samples of different monitors line up exactly.
+        let t_ms = start.elapsed().as_millis() as u64;
 
         let table: Vec<(String, Arc<super::playback::MonitorStats>)> = stats.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         for (id, s) in table {
@@ -369,7 +371,7 @@ fn sample_loop(mut writer: Writer<BufWriter<File>>, header: Header, stats: Stats
             }
             let g = gpu.get(&adapter_id).copied().unwrap_or_default();
             let sample = Sample {
-                t_ms: start.elapsed().as_millis() as u64,
+                t_ms,
                 monitor: meta.index,
                 adapter: adapter_index,
                 file,
