@@ -111,11 +111,69 @@ pub struct App {
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static INBOX: RefCell<VecDeque<AppEvent>> = const { RefCell::new(VecDeque::new()) };
 }
 
-/// Runs `f` with the app, if it exists and isn't already borrowed.
+/// Notifications that must not be lost. While a handler holds the app, the UI
+/// thread can still dispatch *sent* messages (power, display, device, settings)
+/// inside our own cross-thread calls such as `Shell_NotifyIconW`; those wait
+/// here and are applied as soon as the app is free.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AppEvent {
+    Topology,
+    TopologyTimer,
+    Os(OsEvent),
+    Visibility,
+    ThemeChanged,
+    Playback,
+    GifDone,
+    TaskbarCreated,
+}
+
+fn apply_event(a: &mut App, e: AppEvent) {
+    match e {
+        AppEvent::Topology => a.on_topology_changed(),
+        AppEvent::TopologyTimer => a.rebuild_after_topology_change(),
+        AppEvent::Os(e) => a.on_os_event(e),
+        AppEvent::Visibility => a.on_visibility(),
+        AppEvent::ThemeChanged => a.tray.set_theme_icon(tray::taskbar_is_light()),
+        AppEvent::Playback => a.on_playback_events(),
+        AppEvent::GifDone => a.on_gif_done(),
+        AppEvent::TaskbarCreated => {
+            // Explorer restarted: re-add the icon; its desktop windows are new too.
+            a.tray.add();
+            a.on_topology_changed();
+        }
+    }
+}
+
+/// Applies queued events in order while the app is free. If it is borrowed,
+/// the events stay queued: whoever holds it drains them when done.
+fn drain_into<T>(cell: &RefCell<Option<T>>, queue: &RefCell<VecDeque<AppEvent>>, apply: impl Fn(&mut T, AppEvent)) {
+    loop {
+        let Ok(mut guard) = cell.try_borrow_mut() else { return };
+        let Some(app) = guard.as_mut() else { return };
+        let Some(e) = queue.borrow_mut().pop_front() else { return };
+        apply(app, e);
+    }
+}
+
+fn drain() {
+    APP.with(|a| INBOX.with(|q| drain_into(a, q, apply_event)));
+}
+
+/// Queues `e` and applies it now if the app is free.
+fn deliver(e: AppEvent) {
+    INBOX.with(|q| q.borrow_mut().push_back(e));
+    drain();
+}
+
+/// Runs `f` with the app, if it exists and isn't already borrowed; then
+/// applies any events that arrived meanwhile.
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
-    APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f))
+    let r = APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f));
+    drain();
+    r
 }
 
 /// Starts the app on the current thread and runs its message loop until Quit.
@@ -675,44 +733,44 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_PLAYBACK => {
-            with_app(|a| a.on_playback_events());
+            deliver(AppEvent::Playback);
             LRESULT(0)
         }
         WM_GIF_DONE => {
-            with_app(|a| a.on_gif_done());
+            deliver(AppEvent::GifDone);
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
             let area = if lp.0 != 0 { unsafe { windows::core::PCWSTR(lp.0 as *const u16).to_string().unwrap_or_default() } } else { String::new() };
             if area == "ImmersiveColorSet" {
-                with_app(|a| a.tray.set_theme_icon(tray::taskbar_is_light()));
+                deliver(AppEvent::ThemeChanged);
             }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
-            with_app(|a| a.on_topology_changed());
+            deliver(AppEvent::Topology);
             LRESULT(0)
         }
         WM_DEVICECHANGE => {
             if wp.0 == DBT_DEVNODES_CHANGED {
-                with_app(|a| a.on_topology_changed());
+                deliver(AppEvent::Topology);
             }
             LRESULT(1)
         }
         WM_VISIBILITY => {
-            with_app(|a| a.on_visibility());
+            deliver(AppEvent::Visibility);
             LRESULT(0)
         }
         WM_WTSSESSION_CHANGE_ => {
             if let Some(e) = parse_session_change(wp.0) {
-                with_app(|a| a.on_os_event(e));
+                deliver(AppEvent::Os(e));
             }
             LRESULT(0)
         }
         WM_POWERBROADCAST => {
             let e = if wp.0 as u32 == PBT_POWERSETTINGCHANGE { unsafe { power_setting_from_lparam(lp.0) } } else { parse_power_broadcast(wp.0 as u32) };
             if let Some(e) = e {
-                with_app(|a| a.on_os_event(e));
+                deliver(AppEvent::Os(e));
             }
             LRESULT(1)
         }
@@ -725,7 +783,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_TIMER if wp.0 == TIMER_TOPOLOGY => {
-            with_app(|a| a.rebuild_after_topology_change());
+            deliver(AppEvent::TopologyTimer);
             LRESULT(0)
         }
         WM_QUERYENDSESSION => LRESULT(1),
@@ -738,11 +796,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         _ => {
             let tc = with_app(|a| a.taskbar_created).unwrap_or(0);
             if tc != 0 && msg == tc {
-                // Explorer restarted: re-add the icon; its desktop windows are new too.
-                with_app(|a| {
-                    a.tray.add();
-                    a.on_topology_changed();
-                });
+                deliver(AppEvent::TaskbarCreated);
                 return LRESULT(0);
             }
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
@@ -753,6 +807,39 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn events_wait_while_app_is_busy() {
+        let cell: RefCell<Option<Vec<AppEvent>>> = RefCell::new(Some(Vec::new()));
+        let queue = RefCell::new(VecDeque::new());
+        let apply = |v: &mut Vec<AppEvent>, e: AppEvent| v.push(e);
+        {
+            // A handler holds the app (e.g. inside Shell_NotifyIcon) when a sent message arrives.
+            let _busy = cell.borrow_mut();
+            queue.borrow_mut().push_back(AppEvent::Os(OsEvent::DisplayOff(false)));
+            queue.borrow_mut().push_back(AppEvent::Topology);
+            drain_into(&cell, &queue, apply);
+        }
+        assert_eq!(cell.borrow().as_ref().unwrap().len(), 0, "applied while busy");
+        drain_into(&cell, &queue, apply);
+        assert_eq!(cell.borrow().as_ref().unwrap(), &vec![AppEvent::Os(OsEvent::DisplayOff(false)), AppEvent::Topology]);
+        assert!(queue.borrow().is_empty());
+    }
+
+    #[test]
+    fn events_delivered_during_apply_are_not_lost() {
+        let cell: RefCell<Option<Vec<AppEvent>>> = RefCell::new(Some(Vec::new()));
+        let queue = RefCell::new(VecDeque::from([AppEvent::Topology]));
+        drain_into(&cell, &queue, |v, e| {
+            v.push(e);
+            if e == AppEvent::Topology {
+                // A nested sent message during this handler.
+                queue.borrow_mut().push_back(AppEvent::Visibility);
+                drain_into(&cell, &queue, |_, _| panic!("re-entered the app"));
+            }
+        });
+        assert_eq!(cell.borrow().as_ref().unwrap(), &vec![AppEvent::Topology, AppEvent::Visibility]);
+    }
 
     #[test]
     fn notification_copy() {
