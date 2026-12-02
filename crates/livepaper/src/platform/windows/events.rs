@@ -25,6 +25,8 @@ pub const WM_PLAYBACK: u32 = WM_APP + 3;
 pub const WM_GIF_DONE: u32 = WM_APP + 4;
 /// A visibility-relevant window event happened (coalesced).
 pub const WM_VISIBILITY: u32 = WM_APP + 5;
+/// One of our monitor windows was destroyed by someone else (Explorer rebuilt its desktop).
+pub const WM_DESKTOP_LOST: u32 = WM_APP + 6;
 /// Monitors changed and the debounce delay passed (timer id).
 pub const TIMER_TOPOLOGY: usize = 1;
 /// Everything has been paused for a while: give memory back (timer id).

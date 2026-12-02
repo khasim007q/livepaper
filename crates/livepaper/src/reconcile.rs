@@ -17,6 +17,14 @@ pub fn plan_assignments(monitors: &[MonitorInfo], cfg: &Config) -> BTreeMap<Adap
     plan
 }
 
+/// Whether a display or device change actually needs our windows rebuilt. Windows
+/// reports any device plug-in (USB stick, headset) as a possible display change;
+/// rebuilding for those would restart every video. Desktop windows are compared as
+/// raw handles.
+pub fn needs_rebuild(old: &[MonitorInfo], new: &[MonitorInfo], old_worker: Option<isize>, new_worker: Option<isize>, windows_alive: bool) -> bool {
+    old_worker.is_none() || old_worker != new_worker || old != new || !windows_alive
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadAction {
     Spawn(AdapterId),
@@ -56,6 +64,24 @@ mod tests {
             number,
             refresh_hz: 60,
         }
+    }
+
+    #[test]
+    fn rebuild_only_when_something_changed() {
+        let a = vec![mon("A", 1, 1), mon("B", 2, 1)];
+        // A USB stick or headset: same monitors, same desktop window, our windows alive.
+        assert!(!needs_rebuild(&a, &a, Some(7), Some(7), true));
+        // A monitor went away.
+        assert!(needs_rebuild(&a, &a[..1], Some(7), Some(7), true));
+        // A monitor moved / changed resolution.
+        let mut moved = a.clone();
+        moved[1].rect.left = 1920;
+        assert!(needs_rebuild(&a, &moved, Some(7), Some(7), true));
+        // Explorer made a new desktop window, or ours were destroyed with the old one.
+        assert!(needs_rebuild(&a, &a, Some(7), Some(8), true));
+        assert!(needs_rebuild(&a, &a, Some(7), Some(7), false));
+        // Never attached yet.
+        assert!(needs_rebuild(&a, &a, None, Some(7), true));
     }
 
     fn cfg(entries: &[(&str, Option<&str>, FitMode)]) -> Config {

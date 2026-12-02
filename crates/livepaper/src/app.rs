@@ -13,7 +13,7 @@ use crate::platform::windows::telemetry::Recorder;
 use crate::platform::windows::tray::{self, Tray};
 use crate::platform::windows::visibility::{self, Visibility};
 use crate::platform::windows::{desktop, gif, shell};
-use crate::reconcile::{ThreadAction, diff_threads, plan_assignments};
+use crate::reconcile::{ThreadAction, diff_threads, needs_rebuild, plan_assignments};
 use crate::ui_model::{self, MenuCmd, MonitorStatus, MonitorView, PauseReasons};
 use livepaper_core::config::{Config, FitMode};
 use livepaper_core::paths;
@@ -33,6 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Display changes arrive in bursts; act once they've been quiet this long.
 const TOPOLOGY_DEBOUNCE_MS: u32 = 500;
+/// Explorer's desktop window wasn't found (Explorer starting or restarting): try again after this.
+const ATTACH_RETRY_MS: u32 = 2_000;
 /// `WM_DEVICECHANGE`: a device was added or removed.
 const DBT_DEVNODES_CHANGED: usize = 0x0007;
 /// Trim the working set once everything has been paused this long.
@@ -179,6 +181,7 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 /// Starts the app on the current thread and runs its message loop until Quit.
 pub fn run() -> windows::core::Result<()> {
     let hwnd = create_hidden_window(Some(wndproc))?;
+    desktop::set_lost_notify(hwnd);
     let tray = Tray::new(hwnd)?;
     let (gif_tx, gif_rx) = channel();
     let cfg_path = paths::config_path();
@@ -316,6 +319,11 @@ impl App {
                         self.windows.insert(id.clone(), (w, *rect));
                     }
                 }
+            }
+        }
+        if !wanted.is_empty() && self.host.is_none() {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_TOPOLOGY, ATTACH_RETRY_MS, None);
             }
         }
 
@@ -608,6 +616,13 @@ impl App {
         if self.shut_down {
             return;
         }
+        let monitors = monitors::enumerate().unwrap_or_default();
+        let host = desktop::attach().ok();
+        let alive = self.windows.values().all(|(w, _)| unsafe { IsWindow(Some(*w)).as_bool() });
+        let worker = |h: Option<desktop::DesktopHost>| h.map(|h| h.worker.0 as isize);
+        if !needs_rebuild(&self.monitors, &monitors, worker(self.host), worker(host), alive) {
+            return; // e.g. a USB device was plugged in: nothing to redo
+        }
         // Detach every window from its thread before destroying it.
         for h in self.threads.values() {
             h.send(PlaybackCmd::Assign(Vec::new()));
@@ -617,8 +632,8 @@ impl App {
         for (_, (w, _)) in self.windows.drain() {
             desktop::destroy_monitor_window(w);
         }
-        self.refresh_monitors();
-        self.host = desktop::attach().ok();
+        self.monitors = monitors;
+        self.host = host;
         if had_windows {
             desktop::repaint_wallpaper();
         }
@@ -759,6 +774,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_VISIBILITY => {
             deliver(AppEvent::Visibility);
+            LRESULT(0)
+        }
+        WM_DESKTOP_LOST => {
+            deliver(AppEvent::Topology);
             LRESULT(0)
         }
         WM_WTSSESSION_CHANGE_ => {
