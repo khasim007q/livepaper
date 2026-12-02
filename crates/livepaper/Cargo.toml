@@ -1,0 +1,10 @@
+[package]
+name = "livepaper"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+livepaper-core.workspace = true
+serde.workspace = true
+toml.workspace = true
