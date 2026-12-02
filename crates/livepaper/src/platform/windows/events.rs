@@ -5,10 +5,13 @@
 //! message-only windows don't receive broadcasts such as `TaskbarCreated` and
 //! `WM_DISPLAYCHANGE`.
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{HPOWERNOTIFY, RegisterPowerSettingNotification, UnregisterPowerSettingNotification};
+use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification};
+pub use windows::Win32::System::SystemServices::{GUID_CONSOLE_DISPLAY_STATE, GUID_POWER_SAVING_STATUS};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
+use windows::core::{GUID, PCWSTR, w};
 
 pub const HIDDEN_CLASS: PCWSTR = w!("Livepaper.Hidden");
 
@@ -20,8 +23,12 @@ pub const WM_SHOW_MENU: u32 = WM_APP + 2;
 pub const WM_PLAYBACK: u32 = WM_APP + 3;
 /// A GIF conversion finished.
 pub const WM_GIF_DONE: u32 = WM_APP + 4;
+/// A visibility-relevant window event happened (coalesced).
+pub const WM_VISIBILITY: u32 = WM_APP + 5;
 /// Monitors changed and the debounce delay passed (timer id).
 pub const TIMER_TOPOLOGY: usize = 1;
+/// Everything has been paused for a while: give memory back (timer id).
+pub const TIMER_TRIM: usize = 2;
 
 pub fn create_hidden_window(wndproc: WNDPROC) -> windows::core::Result<HWND> {
     unsafe {
@@ -41,4 +48,153 @@ pub fn create_hidden_window(wndproc: WNDPROC) -> windows::core::Result<HWND> {
 /// The message Explorer broadcasts when the taskbar is (re)created.
 pub fn taskbar_created_msg() -> u32 {
     unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }
+}
+
+/// Battery/energy saver (Windows 11). Not in the SDK metadata the `windows` crate uses.
+pub const GUID_ENERGY_SAVER_STATUS: GUID = GUID::from_u128(0x550e8400_e29b_41d4_a716_446655440000);
+
+/// OS state changes that pause playback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OsEvent {
+    Locked(bool),
+    DisplayOff(bool),
+    BatterySaver(bool),
+    Suspended(bool),
+}
+
+/// `WM_WTSSESSION_CHANGE` wParam → lock state. A console disconnect (fast user
+/// switching away) counts as locked.
+pub fn parse_session_change(wparam: usize) -> Option<OsEvent> {
+    match wparam as u32 {
+        WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT => Some(OsEvent::Locked(true)),
+        WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT => Some(OsEvent::Locked(false)),
+        _ => None,
+    }
+}
+
+/// `WM_POWERBROADCAST` wParam (other than `PBT_POWERSETTINGCHANGE`).
+pub fn parse_power_broadcast(wparam: u32) -> Option<OsEvent> {
+    match wparam {
+        PBT_APMSUSPEND => Some(OsEvent::Suspended(true)),
+        PBT_APMRESUMEAUTOMATIC => Some(OsEvent::Suspended(false)),
+        _ => None,
+    }
+}
+
+/// The bytes of a `POWERBROADCAST_SETTING` (GUID, length, data).
+pub fn parse_power_setting(bytes: &[u8]) -> Option<OsEvent> {
+    if bytes.len() < 24 {
+        return None;
+    }
+    let guid = GUID::from_values(
+        u32::from_le_bytes(bytes[0..4].try_into().ok()?),
+        u16::from_le_bytes(bytes[4..6].try_into().ok()?),
+        u16::from_le_bytes(bytes[6..8].try_into().ok()?),
+        bytes[8..16].try_into().ok()?,
+    );
+    let len = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
+    if len < 4 || bytes.len() < 20 + 4 {
+        return None;
+    }
+    let value = u32::from_le_bytes(bytes[20..24].try_into().ok()?);
+    match guid {
+        // 0 = off, 1 = on, 2 = dimmed (still visible).
+        GUID_CONSOLE_DISPLAY_STATE => Some(OsEvent::DisplayOff(value == 0)),
+        GUID_ENERGY_SAVER_STATUS | GUID_POWER_SAVING_STATUS => Some(OsEvent::BatterySaver(value != 0)),
+        _ => None,
+    }
+}
+
+/// Reads the `POWERBROADCAST_SETTING` that `lParam` points to.
+///
+/// # Safety
+/// `lparam` must come from a `WM_POWERBROADCAST` / `PBT_POWERSETTINGCHANGE` message.
+pub unsafe fn power_setting_from_lparam(lparam: isize) -> Option<OsEvent> {
+    if lparam == 0 {
+        return None;
+    }
+    let p = lparam as *const u8;
+    let len = unsafe { std::ptr::read_unaligned(p.add(16) as *const u32) } as usize;
+    let bytes = unsafe { std::slice::from_raw_parts(p, 20 + len.min(64)) };
+    parse_power_setting(bytes)
+}
+
+/// Session (lock / user switch) and power notifications for the hidden window.
+/// Each registration sends the current state right away.
+pub struct OsNotifications {
+    hwnd: HWND,
+    power: Vec<HPOWERNOTIFY>,
+    session: bool,
+}
+
+impl OsNotifications {
+    pub fn register(hwnd: HWND) -> OsNotifications {
+        let session = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok();
+        let recipient = HANDLE(hwnd.0);
+        let reg = |g: &GUID| unsafe { RegisterPowerSettingNotification(recipient, g, DEVICE_NOTIFY_WINDOW_HANDLE) }.ok();
+        let mut power: Vec<HPOWERNOTIFY> = reg(&GUID_CONSOLE_DISPLAY_STATE).into_iter().collect();
+        match reg(&GUID_ENERGY_SAVER_STATUS) {
+            Some(h) => power.push(h),
+            None => power.extend(reg(&GUID_POWER_SAVING_STATUS)),
+        }
+        OsNotifications { hwnd, power, session }
+    }
+}
+
+impl Drop for OsNotifications {
+    fn drop(&mut self) {
+        unsafe {
+            for h in self.power.drain(..) {
+                let _ = UnregisterPowerSettingNotification(h);
+            }
+            if self.session {
+                let _ = WTSUnRegisterSessionNotification(self.hwnd);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setting(guid: GUID, value: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&guid.data1.to_le_bytes());
+        b.extend_from_slice(&guid.data2.to_le_bytes());
+        b.extend_from_slice(&guid.data3.to_le_bytes());
+        b.extend_from_slice(&guid.data4);
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.extend_from_slice(&value.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn session_events() {
+        assert_eq!(parse_session_change(7), Some(OsEvent::Locked(true)));
+        assert_eq!(parse_session_change(8), Some(OsEvent::Locked(false)));
+        assert_eq!(parse_session_change(2), Some(OsEvent::Locked(true)), "console disconnect (user switch)");
+        assert_eq!(parse_session_change(1), Some(OsEvent::Locked(false)));
+        assert_eq!(parse_session_change(5), None);
+    }
+
+    #[test]
+    fn power_settings() {
+        let off = setting(GUID_CONSOLE_DISPLAY_STATE, 0);
+        assert_eq!(parse_power_setting(&off), Some(OsEvent::DisplayOff(true)));
+        assert_eq!(parse_power_setting(&setting(GUID_CONSOLE_DISPLAY_STATE, 1)), Some(OsEvent::DisplayOff(false)));
+        assert_eq!(parse_power_setting(&setting(GUID_CONSOLE_DISPLAY_STATE, 2)), Some(OsEvent::DisplayOff(false)), "dimmed is still visible");
+        assert_eq!(parse_power_setting(&setting(GUID_ENERGY_SAVER_STATUS, 1)), Some(OsEvent::BatterySaver(true)));
+        assert_eq!(parse_power_setting(&setting(GUID_ENERGY_SAVER_STATUS, 0)), Some(OsEvent::BatterySaver(false)));
+        assert_eq!(parse_power_setting(&setting(GUID_POWER_SAVING_STATUS, 1)), Some(OsEvent::BatterySaver(true)));
+        assert_eq!(parse_power_setting(&setting(GUID::from_u128(1), 1)), None);
+        assert_eq!(parse_power_setting(&off[..10]), None, "truncated");
+    }
+
+    #[test]
+    fn suspend_resume() {
+        assert_eq!(parse_power_broadcast(PBT_APMSUSPEND), Some(OsEvent::Suspended(true)));
+        assert_eq!(parse_power_broadcast(PBT_APMRESUMEAUTOMATIC), Some(OsEvent::Suspended(false)));
+        assert_eq!(parse_power_broadcast(10), None);
+    }
 }
