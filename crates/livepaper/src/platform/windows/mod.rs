@@ -1,4 +1,5 @@
 pub mod decoder;
+pub mod desktop;
 pub mod gif;
 pub mod gpu;
 pub mod monitors;
