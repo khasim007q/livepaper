@@ -3,6 +3,7 @@ pub mod desktop;
 pub mod gif;
 pub mod gpu;
 pub mod monitors;
+pub mod playback;
 pub mod presenter;
 
 /// True if `LIVEPAPER_FORCE` asks for this fallback (`software`, `warp` or `shader`),
