@@ -1,0 +1,415 @@
+//! Video decoding with the best available path: GPU hardware, then CPU, then WARP.
+
+use super::forced;
+use super::gpu::{Gpu, GpuKind};
+use std::path::Path;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Variant::VT_I8;
+use windows::core::{GUID, HSTRING, Interface, PCWSTR};
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodePath {
+    Hardware = 0,
+    Software = 1,
+    Warp = 2,
+}
+
+impl DecodePath {
+    pub fn from_u8(v: u8) -> DecodePath {
+        match v {
+            1 => DecodePath::Software,
+            2 => DecodePath::Warp,
+            _ => DecodePath::Hardware,
+        }
+    }
+}
+
+pub enum FrameTexture {
+    /// A hardware-decoded frame: one slice of the decoder's texture array.
+    Nv12 { tex: ID3D11Texture2D, index: u32 },
+    /// A CPU-decoded frame uploaded to the GPU.
+    Bgra(ID3D11Texture2D),
+}
+
+pub struct DecodedFrame {
+    pub pts_us: i64,
+    pub duration_us: i64,
+    pub tex: FrameTexture,
+    /// Keeps the decoder's pooled surface from being reused while we hold the frame.
+    _sample: Option<IMFSample>,
+}
+
+#[derive(Debug)]
+pub enum DecodeError {
+    NotFound,
+    Unsupported(String),
+    Other(windows::core::Error),
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DecodeError::NotFound => write!(f, "file not found"),
+            DecodeError::Unsupported(m) => write!(f, "unsupported or damaged file ({m})"),
+            DecodeError::Other(e) => write!(f, "{}", e.message()),
+        }
+    }
+}
+impl std::error::Error for DecodeError {}
+
+impl From<windows::core::Error> for DecodeError {
+    fn from(e: windows::core::Error) -> Self {
+        DecodeError::Other(e)
+    }
+}
+
+const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+/// CPU-decoded frames rotate through this many textures, so uploading the
+/// look-ahead frame never overwrites the frame being shown.
+const UPLOAD_RING: usize = 3;
+
+pub struct Decoder {
+    reader: IMFSourceReader,
+    path: DecodePath,
+    size: (u32, u32),
+    duration_us: i64,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    ring: Vec<ID3D11Texture2D>,
+    ring_next: usize,
+    pending: Option<DecodedFrame>,
+    scratch: Vec<u8>,
+}
+
+fn split(v: u64) -> (u32, u32) {
+    ((v >> 32) as u32, v as u32)
+}
+
+fn open_reader(path: &Path, manager: Option<&IMFDXGIDeviceManager>) -> windows::core::Result<IMFSourceReader> {
+    unsafe {
+        let mut attrs: Option<IMFAttributes> = None;
+        MFCreateAttributes(&mut attrs, 3)?;
+        let attrs = attrs.expect("attributes");
+        if let Some(m) = manager {
+            attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, m)?;
+            attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+        }
+        // Lets MF insert a converter/scaler when the decoder's output differs from what we ask.
+        attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+        let url = HSTRING::from(path.as_os_str());
+        let r = MFCreateSourceReaderFromURL(PCWSTR(url.as_ptr()), &attrs)?;
+        r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+        r.SetStreamSelection(VIDEO, true)?;
+        Ok(r)
+    }
+}
+
+fn set_output(reader: &IMFSourceReader, subtype: &GUID, size: Option<(u32, u32)>) -> windows::core::Result<(u32, u32)> {
+    unsafe {
+        let t = MFCreateMediaType()?;
+        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        t.SetGUID(&MF_MT_SUBTYPE, subtype)?;
+        if let Some((w, h)) = size {
+            t.SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | h as u64)?;
+        }
+        reader.SetCurrentMediaType(VIDEO, None, &t)?;
+        visible_size(&reader.GetCurrentMediaType(VIDEO)?)
+    }
+}
+
+/// The picture's visible size. Hardware decoders pad surfaces (e.g. 180 → 192 rows);
+/// the display aperture says how much of the surface is the actual picture.
+fn visible_size(t: &IMFMediaType) -> windows::core::Result<(u32, u32)> {
+    let full = split(unsafe { t.GetUINT64(&MF_MT_FRAME_SIZE)? });
+    for key in [&MF_MT_MINIMUM_DISPLAY_APERTURE, &MF_MT_GEOMETRIC_APERTURE] {
+        let mut area = MFVideoArea::default();
+        let buf = unsafe { std::slice::from_raw_parts_mut(&mut area as *mut _ as *mut u8, size_of::<MFVideoArea>()) };
+        if unsafe { t.GetBlob(key, buf, None) }.is_ok() && area.Area.cx > 0 && area.Area.cy > 0 {
+            return Ok(((area.Area.cx as u32).min(full.0), (area.Area.cy as u32).min(full.1)));
+        }
+    }
+    Ok(full)
+}
+
+/// Largest even size that fits in `max` while keeping the aspect ratio; never upscales.
+fn capped(native: (u32, u32), max: (u32, u32)) -> (u32, u32) {
+    let (w, h) = native;
+    if w <= max.0 && h <= max.1 {
+        return native;
+    }
+    let s = (max.0 as f64 / w as f64).min(max.1 as f64 / h as f64);
+    let even = |v: f64| ((v.round() as u32).max(2) + 1) & !1;
+    (even(w as f64 * s), even(h as f64 * s))
+}
+
+impl Decoder {
+    /// Opens `path` for playback on `gpu`. Tries hardware decoding first unless
+    /// `force_software` (or `LIVEPAPER_FORCE=software`); CPU-decoded output is capped to `max_out`.
+    pub fn open(path: &Path, gpu: &Gpu, max_out: (u32, u32), force_software: bool) -> Result<Decoder, DecodeError> {
+        if !path.is_file() {
+            return Err(DecodeError::NotFound);
+        }
+        let force_software = force_software || forced("software");
+        if gpu.kind == GpuKind::Hardware && !force_software {
+            if let Some(m) = &gpu.dxgi_manager {
+                if let Ok(d) = Self::open_hardware(path, gpu, m) {
+                    return Ok(d);
+                }
+            }
+        }
+        Self::open_software(path, gpu, max_out)
+    }
+
+    fn base(reader: IMFSourceReader, path: DecodePath, size: (u32, u32), gpu: &Gpu) -> windows::core::Result<Decoder> {
+        let pv = unsafe { reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION) };
+        let duration_us = pv.map(|p| unsafe { p.Anonymous.Anonymous.Anonymous.uhVal } as i64 / 10).unwrap_or(0);
+        Ok(Decoder {
+            reader,
+            path,
+            size,
+            duration_us,
+            device: gpu.device.clone(),
+            context: gpu.context.clone(),
+            ring: Vec::new(),
+            ring_next: 0,
+            pending: None,
+            scratch: Vec::new(),
+        })
+    }
+
+    fn open_hardware(path: &Path, gpu: &Gpu, m: &IMFDXGIDeviceManager) -> windows::core::Result<Decoder> {
+        let reader = open_reader(path, Some(m))?;
+        let size = set_output(&reader, &MFVideoFormat_NV12, None)?;
+        let mut d = Self::base(reader, DecodePath::Hardware, size, gpu)?;
+        // Probe: the first frame must arrive as a GPU texture, or this isn't really hardware decoding.
+        match d.read_frame()? {
+            Some(f) if matches!(f.tex, FrameTexture::Nv12 { .. }) => d.pending = Some(f),
+            _ => return Err(windows::core::Error::from_hresult(MF_E_UNSUPPORTED_D3D_TYPE)),
+        }
+        Ok(d)
+    }
+
+    fn open_software(path: &Path, gpu: &Gpu, max_out: (u32, u32)) -> Result<Decoder, DecodeError> {
+        let unsupported = |e: windows::core::Error| DecodeError::Unsupported(e.message());
+        let reader = open_reader(path, None).map_err(unsupported)?;
+        let native = unsafe { reader.GetNativeMediaType(VIDEO, 0) }
+            .and_then(|t| unsafe { t.GetUINT64(&MF_MT_FRAME_SIZE) })
+            .map(split)
+            .map_err(unsupported)?;
+        let size = set_output(&reader, &MFVideoFormat_RGB32, Some(capped(native, max_out))).map_err(unsupported)?;
+        let path_kind = if gpu.kind == GpuKind::Warp { DecodePath::Warp } else { DecodePath::Software };
+        Ok(Self::base(reader, path_kind, size, gpu)?)
+    }
+
+    pub fn path(&self) -> DecodePath {
+        self.path
+    }
+    /// Size of the frames this decoder outputs.
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+    pub fn duration_us(&self) -> i64 {
+        self.duration_us
+    }
+
+    /// The next frame, or `None` at the end of the video.
+    pub fn next(&mut self) -> windows::core::Result<Option<DecodedFrame>> {
+        if let Some(f) = self.pending.take() {
+            return Ok(Some(f));
+        }
+        self.read_frame()
+    }
+
+    /// Seeks back to the start.
+    pub fn rewind(&mut self) -> windows::core::Result<()> {
+        self.pending = None;
+        let mut pv = PROPVARIANT::default();
+        unsafe {
+            (*pv.Anonymous.Anonymous).vt = VT_I8;
+            (*pv.Anonymous.Anonymous).Anonymous.hVal = 0;
+            self.reader.SetCurrentPosition(&GUID::zeroed(), &pv)
+        }
+    }
+
+    fn read_frame(&mut self) -> windows::core::Result<Option<DecodedFrame>> {
+        loop {
+            let (mut flags, mut ts, mut sample) = (0u32, 0i64, None);
+            unsafe { self.reader.ReadSample(VIDEO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))? };
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                return Ok(None);
+            }
+            if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                let cur = unsafe { self.reader.GetCurrentMediaType(VIDEO)? };
+                self.size = visible_size(&cur)?;
+                self.ring.clear();
+            }
+            let Some(sample) = sample else { continue }; // stream tick or gap
+            let duration_us = unsafe { sample.GetSampleDuration() }.unwrap_or(0) / 10;
+            let buffer = unsafe { sample.GetBufferByIndex(0)? };
+            let tex = if let Ok(dx) = buffer.cast::<IMFDXGIBuffer>() {
+                let mut raw = std::ptr::null_mut();
+                unsafe { dx.GetResource(&ID3D11Texture2D::IID, &mut raw)? };
+                let tex = unsafe { ID3D11Texture2D::from_raw(raw) };
+                FrameTexture::Nv12 { tex, index: unsafe { dx.GetSubresourceIndex()? } }
+            } else {
+                FrameTexture::Bgra(self.upload(&buffer)?)
+            };
+            let keep = matches!(tex, FrameTexture::Nv12 { .. }).then_some(sample);
+            return Ok(Some(DecodedFrame { pts_us: ts / 10, duration_us, tex, _sample: keep }));
+        }
+    }
+
+    /// Copies a CPU-decoded RGB32 frame into the next texture of the upload ring.
+    fn upload(&mut self, buffer: &IMFMediaBuffer) -> windows::core::Result<ID3D11Texture2D> {
+        let (w, h) = self.size;
+        if self.ring.is_empty() {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32 | D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..Default::default()
+            };
+            for _ in 0..UPLOAD_RING {
+                let mut t = None;
+                unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut t))? };
+                self.ring.push(t.expect("texture"));
+            }
+        }
+        let row = w as usize * 4;
+        self.scratch.resize(row * h as usize, 0);
+        unsafe {
+            if let Ok(b2) = buffer.cast::<IMF2DBuffer>() {
+                // Lock2D gives the first visible row and a pitch that is negative for bottom-up images.
+                let (mut p, mut pitch) = (std::ptr::null_mut(), 0i32);
+                b2.Lock2D(&mut p, &mut pitch)?;
+                for y in 0..h as usize {
+                    let src = p.offset(y as isize * pitch as isize);
+                    std::ptr::copy_nonoverlapping(src, self.scratch[y * row..].as_mut_ptr(), row);
+                }
+                b2.Unlock2D()?;
+            } else {
+                let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
+                buffer.Lock(&mut p, None, Some(&mut len))?;
+                let n = (len as usize).min(self.scratch.len());
+                std::ptr::copy_nonoverlapping(p, self.scratch.as_mut_ptr(), n);
+                buffer.Unlock()?;
+            }
+            for px in self.scratch.chunks_exact_mut(4) {
+                px[3] = 255; // RGB32's fourth byte is undefined; make it opaque
+            }
+            let tex = self.ring[self.ring_next].clone();
+            self.ring_next = (self.ring_next + 1) % UPLOAD_RING;
+            self.context.UpdateSubresource(&tex, 0, None, self.scratch.as_ptr() as _, row as u32, 0);
+            Ok(tex)
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::platform::windows::gif::tests::test_dir;
+    use crate::platform::windows::gpu::{GpuKind, create_gpu, create_warp};
+    use crate::platform::windows::monitors::enumerate;
+    use livepaper_core::media::{MfRuntime, testutil::make_test_video};
+    use std::path::PathBuf;
+
+    pub(crate) fn fixture(frames: u32) -> PathBuf {
+        let p = test_dir().join("fixture.mp4");
+        make_test_video(&p, 320, 180, frames, 30).unwrap();
+        p
+    }
+
+    pub(crate) fn primary_gpu() -> crate::platform::windows::gpu::Gpu {
+        let ms = enumerate().unwrap();
+        let m = ms.iter().find(|m| m.primary).unwrap();
+        create_gpu(m.adapter).unwrap()
+    }
+
+    fn read_all(d: &mut Decoder) -> Vec<i64> {
+        let mut pts = Vec::new();
+        while let Some(f) = d.next().unwrap() {
+            pts.push(f.pts_us);
+        }
+        pts
+    }
+
+    #[test]
+    fn hardware_decode_reads_all_frames() {
+        let _mf = MfRuntime::start().unwrap();
+        let file = fixture(60);
+        let gpu = primary_gpu();
+        let mut d = Decoder::open(&file, &gpu, (1920, 1080), false).unwrap();
+        if gpu.kind == GpuKind::Hardware {
+            assert_eq!(d.path(), DecodePath::Hardware);
+        }
+        assert_eq!(d.size(), (320, 180));
+        assert!((d.duration_us() - 2_000_000).abs() <= 34_000);
+        let pts = read_all(&mut d);
+        assert_eq!(pts.len(), 60);
+        assert!(pts.windows(2).all(|w| w[0] <= w[1]));
+        assert!((pts[59] - 1_966_667).abs() <= 1_000, "last pts {}", pts[59]);
+    }
+
+    #[test]
+    fn rewind_restarts_at_zero() {
+        let _mf = MfRuntime::start().unwrap();
+        let file = fixture(30);
+        let gpu = primary_gpu();
+        let mut d = Decoder::open(&file, &gpu, (1920, 1080), false).unwrap();
+        while d.next().unwrap().is_some() {}
+        d.rewind().unwrap();
+        let f = d.next().unwrap().expect("frame after rewind");
+        assert!(f.pts_us < 1_000, "pts {}", f.pts_us);
+    }
+
+    #[test]
+    fn software_path_when_forced() {
+        let _mf = MfRuntime::start().unwrap();
+        let file = fixture(60);
+        let gpu = primary_gpu();
+        let mut d = Decoder::open(&file, &gpu, (1920, 1080), true).unwrap();
+        assert_eq!(d.path(), DecodePath::Software);
+        assert_eq!(read_all(&mut d).len(), 60);
+    }
+
+    #[test]
+    fn software_path_caps_output_size() {
+        let _mf = MfRuntime::start().unwrap();
+        let file = fixture(5);
+        let gpu = primary_gpu();
+        let d = Decoder::open(&file, &gpu, (160, 160), true).unwrap();
+        assert_eq!(d.size(), (160, 90));
+    }
+
+    #[test]
+    fn warp_path_works() {
+        let _mf = MfRuntime::start().unwrap();
+        let file = fixture(60);
+        let gpu = create_warp().unwrap();
+        let mut d = Decoder::open(&file, &gpu, (1920, 1080), false).unwrap();
+        assert_eq!(d.path(), DecodePath::Warp);
+        assert_eq!(read_all(&mut d).len(), 60);
+    }
+
+    #[test]
+    fn open_missing_and_garbage_files_fail_cleanly() {
+        let _mf = MfRuntime::start().unwrap();
+        let gpu = primary_gpu();
+        let missing = test_dir().join("nope.mp4");
+        assert!(matches!(Decoder::open(&missing, &gpu, (1920, 1080), false), Err(DecodeError::NotFound)));
+        let garbage = test_dir().join("garbage.mp4");
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        std::fs::write(&garbage, bytes).unwrap();
+        assert!(matches!(Decoder::open(&garbage, &gpu, (1920, 1080), false), Err(DecodeError::Unsupported(_))));
+    }
+}
