@@ -11,7 +11,7 @@ use crate::platform::windows::monitors::{self, AdapterId, MonitorInfo};
 use crate::platform::windows::playback::{self, Assignment, PlaybackCmd, PlaybackEvent, PlaybackHandle, SendHwnd, StatsTable};
 use crate::platform::windows::tray::{self, Tray};
 use crate::platform::windows::{desktop, gif, shell};
-use crate::reconcile::plan_assignments;
+use crate::reconcile::{ThreadAction, diff_threads, plan_assignments};
 use crate::ui_model::{self, MenuCmd, MonitorStatus, MonitorView, PauseReasons};
 use livepaper_core::config::{Config, FitMode};
 use livepaper_core::paths;
@@ -27,6 +27,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Display changes arrive in bursts; act once they've been quiet this long.
+const TOPOLOGY_DEBOUNCE_MS: u32 = 500;
+/// `WM_DEVICECHANGE`: a device was added or removed.
+const DBT_DEVNODES_CHANGED: usize = 0x0007;
 
 /// Tray notifications (NOTIFYICON_VERSION_4): left click / keyboard select.
 const NIN_SELECT: u32 = WM_USER;
@@ -191,10 +195,11 @@ impl App {
         plan.retain(|_, list| !list.is_empty());
         let wanted: HashMap<String, livepaper_core::geometry::Rect> = plan.values().flatten().map(|(m, _, _)| (m.id.clone(), m.rect)).collect();
 
-        // 1. Stop threads whose GPU has nothing to play; tell the others what they keep.
-        let gone_adapters: Vec<AdapterId> = self.threads.keys().filter(|a| !plan.contains_key(a)).copied().collect();
-        for a in gone_adapters {
-            if let Some(h) = self.threads.remove(&a) {
+        let actions = diff_threads(&self.threads.keys().copied().collect(), &plan);
+
+        // 1. Stop threads whose GPU has nothing to play (releasing that GPU); tell the others what they keep.
+        for a in actions.iter().filter_map(|x| if let ThreadAction::Quit(a) = x { Some(a) } else { None }) {
+            if let Some(h) = self.threads.remove(a) {
                 h.quit_and_join(QUIT_TIMEOUT);
             }
         }
@@ -228,24 +233,31 @@ impl App {
             }
         }
 
-        // 3. Start threads and hand out assignments.
-        for (adapter, list) in &plan {
-            let assigns = self.assignments_for(list);
-            let h = self.threads.entry(*adapter).or_insert_with(|| {
-                let (events, hwnd) = (self.events.clone(), SendHwnd(self.hwnd));
-                playback::spawn(
-                    *adapter,
-                    self.stats.clone(),
-                    Box::new(move |e| {
-                        events.lock().unwrap_or_else(|e| e.into_inner()).push_back(e);
-                        let h = hwnd;
-                        unsafe {
-                            let _ = PostMessageW(Some(h.0), WM_PLAYBACK, WPARAM(0), LPARAM(0));
-                        }
-                    }),
-                )
-            });
-            h.send(PlaybackCmd::Assign(assigns));
+        // 3. Start threads for GPUs that gained monitors, then hand out assignments.
+        for action in actions {
+            match action {
+                ThreadAction::Quit(_) => {}
+                ThreadAction::Spawn(adapter) => {
+                    let (events, hwnd) = (self.events.clone(), SendHwnd(self.hwnd));
+                    let h = playback::spawn(
+                        adapter,
+                        self.stats.clone(),
+                        Box::new(move |e| {
+                            events.lock().unwrap_or_else(|e| e.into_inner()).push_back(e);
+                            let h = hwnd;
+                            unsafe {
+                                let _ = PostMessageW(Some(h.0), WM_PLAYBACK, WPARAM(0), LPARAM(0));
+                            }
+                        }),
+                    );
+                    self.threads.insert(adapter, h);
+                }
+                ThreadAction::Assign(adapter) => {
+                    if let Some(h) = self.threads.get(&adapter) {
+                        h.send(PlaybackCmd::Assign(self.assignments_for(&plan[&adapter])));
+                    }
+                }
+            }
         }
         self.send_pauses();
         self.update_tooltip();
@@ -373,18 +385,37 @@ impl App {
         self.update_tooltip();
     }
 
-    /// Explorer restarted: the desktop windows died with it. Rebuild everything.
-    fn on_taskbar_created(&mut self) {
-        self.tray.add();
+    /// Monitors, GPUs or Explorer's desktop may have changed. Windows sends several
+    /// events per switch, so wait until they settle (each event restarts the delay).
+    pub fn on_topology_changed(&mut self) {
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_TOPOLOGY, TOPOLOGY_DEBOUNCE_MS, None);
+        }
+    }
+
+    /// Re-reads monitors, re-finds Explorer's desktop window and rebuilds every
+    /// monitor window, then lets [App::apply] start, stop and re-assign threads.
+    fn rebuild_after_topology_change(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_TOPOLOGY);
+        }
+        if self.shut_down {
+            return;
+        }
+        // Detach every window from its thread before destroying it.
         for h in self.threads.values() {
             h.send(PlaybackCmd::Assign(Vec::new()));
             Self::sync(h);
         }
+        let had_windows = !self.windows.is_empty();
         for (_, (w, _)) in self.windows.drain() {
             desktop::destroy_monitor_window(w);
         }
-        self.host = None;
         self.refresh_monitors();
+        self.host = desktop::attach().ok();
+        if had_windows {
+            desktop::repaint_wallpaper();
+        }
         self.apply();
     }
 
@@ -501,6 +532,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
+        WM_DISPLAYCHANGE => {
+            with_app(|a| a.on_topology_changed());
+            LRESULT(0)
+        }
+        WM_DEVICECHANGE => {
+            if wp.0 == DBT_DEVNODES_CHANGED {
+                with_app(|a| a.on_topology_changed());
+            }
+            LRESULT(1)
+        }
+        WM_TIMER if wp.0 == TIMER_TOPOLOGY => {
+            with_app(|a| a.rebuild_after_topology_change());
+            LRESULT(0)
+        }
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => {
             if wp.0 != 0 {
@@ -511,7 +556,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         _ => {
             let tc = with_app(|a| a.taskbar_created).unwrap_or(0);
             if tc != 0 && msg == tc {
-                with_app(|a| a.on_taskbar_created());
+                // Explorer restarted: re-add the icon; its desktop windows are new too.
+                with_app(|a| {
+                    a.tray.add();
+                    a.on_topology_changed();
+                });
                 return LRESULT(0);
             }
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
