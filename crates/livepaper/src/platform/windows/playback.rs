@@ -518,7 +518,7 @@ impl Dec {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::platform::windows::decoder::tests::fixture;
     use crate::platform::windows::{desktop, monitors};
@@ -530,15 +530,15 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
 
     /// Writes a 320x180 30 fps test clip (Media Foundation must be running to encode it).
-    fn clip(frames: u32) -> std::path::PathBuf {
+    pub(crate) fn clip(frames: u32) -> std::path::PathBuf {
         let _mf = MfRuntime::start().unwrap();
         fixture(frames)
     }
 
     /// Desktop-attached windows are a shared resource; run these tests one at a time.
-    static SERIAL: Mutex<()> = Mutex::new(());
+    pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
 
-    fn pump_for(d: Duration) {
+    pub(crate) fn pump_for(d: Duration) {
         let end = Instant::now() + d;
         while Instant::now() < end {
             unsafe {
@@ -551,14 +551,14 @@ mod tests {
         }
     }
 
-    struct Rig {
+    pub(crate) struct Rig {
         handle: Option<PlaybackHandle>,
-        stats: StatsTable,
+        pub(crate) stats: StatsTable,
         windows: Vec<HWND>,
     }
 
     impl Rig {
-        fn new(n: usize, file: &std::path::Path) -> Rig {
+        pub(crate) fn new(n: usize, file: &std::path::Path) -> Rig {
             let ms = monitors::enumerate().unwrap();
             let primary = ms.iter().find(|m| m.primary).unwrap();
             let host = desktop::attach().unwrap();

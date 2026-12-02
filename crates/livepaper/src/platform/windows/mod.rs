@@ -7,6 +7,7 @@ pub mod monitors;
 pub mod playback;
 pub mod presenter;
 pub mod shell;
+pub mod telemetry;
 pub mod tray;
 pub mod visibility;
 

@@ -9,6 +9,7 @@ use crate::platform::windows::decoder::DecodePath;
 use crate::platform::windows::events::*;
 use crate::platform::windows::monitors::{self, AdapterId, MonitorInfo};
 use crate::platform::windows::playback::{self, Assignment, PlaybackCmd, PlaybackEvent, PlaybackHandle, SendHwnd, StatsTable};
+use crate::platform::windows::telemetry::Recorder;
 use crate::platform::windows::tray::{self, Tray};
 use crate::platform::windows::visibility::{self, Visibility};
 use crate::platform::windows::{desktop, gif, shell};
@@ -37,6 +38,9 @@ const DBT_DEVNODES_CHANGED: usize = 0x0007;
 /// Trim the working set once everything has been paused this long.
 const TRIM_AFTER_MS: u32 = 60_000;
 const WM_WTSSESSION_CHANGE_: u32 = 0x02B1;
+/// While recording, check this often whether the recorder stopped by itself.
+const RECORDING_CHECK_MS: u32 = 60_000;
+const TIMER_RECORDING: usize = 3;
 
 /// Tray notifications (NOTIFYICON_VERSION_4): left click / keyboard select.
 const NIN_SELECT: u32 = WM_USER;
@@ -99,7 +103,7 @@ pub struct App {
     failed: HashSet<PathBuf>,
     /// Files already reported (missing / CPU decoding) this session.
     reported: HashSet<(PathBuf, &'static str)>,
-    recording: Option<RecordMode>,
+    recorder: Option<Recorder>,
     taskbar_created: u32,
     menu_closed_at: Option<Instant>,
     shut_down: bool,
@@ -143,7 +147,7 @@ pub fn run() -> windows::core::Result<()> {
         gif_rx,
         failed: HashSet::new(),
         reported: HashSet::new(),
-        recording: None,
+        recorder: None,
         taskbar_created: taskbar_created_msg(),
         menu_closed_at: None,
         shut_down: false,
@@ -410,8 +414,57 @@ impl App {
         self.tray.set_tooltip(&t);
     }
 
-    fn menu(&self) -> Vec<ui_model::MenuItem> {
-        ui_model::build_menu(&self.views(), self.cfg.paused, self.recording, self.cfg.autostart)
+    fn menu(&mut self) -> Vec<ui_model::MenuItem> {
+        self.reap_recorder();
+        let recording = self.recorder.as_ref().map(|r| r.mode());
+        ui_model::build_menu(&self.views(), self.cfg.paused, recording, self.cfg.autostart)
+    }
+
+    /// Starts a telemetry recording. Only pauses every other monitor so their
+    /// GPU work doesn't mix into the readings.
+    fn start_recording(&mut self, mode: RecordMode) {
+        if self.recorder.is_some() {
+            return;
+        }
+        match Recorder::start(mode, &self.monitors, self.stats.clone(), &paths::telemetry_dir()) {
+            Ok(r) => {
+                self.recorder = Some(r);
+                if let RecordMode::Only { monitor_index } = mode {
+                    for (i, m) in self.monitors.iter().enumerate() {
+                        self.reasons.entry(m.id.clone()).or_default().set(PauseReasons::TELEMETRY_ISOLATION, i != monitor_index as usize);
+                    }
+                    self.send_pauses(false);
+                }
+                unsafe {
+                    SetTimer(Some(self.hwnd), TIMER_RECORDING, RECORDING_CHECK_MS, None);
+                }
+                self.update_tooltip();
+            }
+            Err(e) => self.tray.notify("Livepaper", &format!("Couldn't start recording: {e}")),
+        }
+    }
+
+    fn stop_recording(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_RECORDING);
+        }
+        let Some(r) = self.recorder.take() else { return };
+        let path = r.stop();
+        for r in self.reasons.values_mut() {
+            r.remove(PauseReasons::TELEMETRY_ISOLATION);
+        }
+        self.send_pauses(false);
+        self.update_tooltip();
+        if !self.shut_down {
+            self.tray.notify("Livepaper", &format!("Telemetry saved: {}", file_name(&path)));
+        }
+    }
+
+    /// Cleans up after a recording that stopped by itself (the 30-minute cap).
+    fn reap_recorder(&mut self) {
+        if self.recorder.as_ref().is_some_and(|r| r.finished()) {
+            self.stop_recording();
+        }
     }
 
     fn toggle_pause(&mut self) {
@@ -542,8 +595,13 @@ impl App {
                 }
             }
             MenuCmd::OpenTelemetryFolder => shell::open_folder(&paths::telemetry_dir()),
-            // Telemetry recording is wired up with the recorder.
-            MenuCmd::RecordAll | MenuCmd::RecordOnly(_) | MenuCmd::RecordStop => {}
+            MenuCmd::RecordAll => self.start_recording(RecordMode::All),
+            MenuCmd::RecordOnly(n) => {
+                if let Some(i) = self.monitors.iter().position(|m| m.number == n) {
+                    self.start_recording(RecordMode::Only { monitor_index: i as u16 });
+                }
+            }
+            MenuCmd::RecordStop => self.stop_recording(),
             MenuCmd::Quit => self.shutdown(),
         }
         None
@@ -556,6 +614,7 @@ impl App {
             return;
         }
         self.shut_down = true;
+        self.stop_recording();
         self.visibility = None;
         self.os = None;
         for (_, h) in self.threads.drain() {
@@ -656,6 +715,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 with_app(|a| a.on_os_event(e));
             }
             LRESULT(1)
+        }
+        WM_TIMER if wp.0 == TIMER_RECORDING => {
+            with_app(|a| a.reap_recorder());
+            LRESULT(0)
         }
         WM_TIMER if wp.0 == TIMER_TRIM => {
             with_app(|a| a.on_trim_timer());
