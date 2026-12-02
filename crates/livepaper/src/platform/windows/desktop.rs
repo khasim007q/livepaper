@@ -5,7 +5,9 @@
 //! made that WorkerW a child of Progman; older builds make it a top-level window.
 
 use livepaper_core::geometry::Rect;
+use std::cell::Cell;
 use std::sync::Once;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -85,6 +87,15 @@ unsafe extern "system" fn monitor_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
         // Our swap chain paints everything; skip GDI erasing to avoid flicker.
         WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_DESTROY => {
+            let notify = LOST_NOTIFY.load(Ordering::Relaxed);
+            if notify != 0 && !DESTROYING.with(|d| d.get()) {
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(notify as *mut _)), crate::platform::windows::events::WM_DESKTOP_LOST, WPARAM(0), LPARAM(0));
+                }
+            }
+            LRESULT(0)
+        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
 }
@@ -131,10 +142,25 @@ pub fn create_monitor_window(host: &DesktopHost, rect: Rect) -> windows::core::R
     }
 }
 
+/// Window that hears about monitor windows destroyed by someone else.
+static LOST_NOTIFY: AtomicIsize = AtomicIsize::new(0);
+
+thread_local! {
+    static DESTROYING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// When a monitor window is destroyed other than by [destroy_monitor_window]
+/// (its parent WorkerW went away), `WM_DESKTOP_LOST` is posted to `hwnd`.
+pub fn set_lost_notify(hwnd: HWND) {
+    LOST_NOTIFY.store(hwnd.0 as isize, Ordering::Relaxed);
+}
+
 pub fn destroy_monitor_window(hwnd: HWND) {
+    DESTROYING.with(|d| d.set(true));
     unsafe {
         let _ = DestroyWindow(hwnd);
     }
+    DESTROYING.with(|d| d.set(false));
 }
 
 /// Makes Explorer redraw the normal wallpaper (after our windows are gone, or at
@@ -156,6 +182,33 @@ pub fn repaint_wallpaper() {
 mod tests {
     use super::*;
     use livepaper_core::geometry::Rect;
+
+    #[test]
+    fn foreign_destroy_of_our_window_is_reported() {
+        use crate::platform::windows::events::{WM_DESKTOP_LOST, create_hidden_window};
+        unsafe extern "system" fn def(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            unsafe { DefWindowProcW(h, m, w, l) }
+        }
+        let notify = create_hidden_window(Some(def)).unwrap();
+        set_lost_notify(notify);
+        // Stand-in for Explorer's WorkerW.
+        let parent = create_hidden_window(Some(def)).unwrap();
+        let host = DesktopHost { worker: parent, layout: DesktopLayout::Modern, origin: (0, 0) };
+        let rect = Rect { left: 0, top: 0, right: 64, bottom: 64 };
+        let pending = |hwnd| unsafe {
+            let mut m = MSG::default();
+            PeekMessageW(&mut m, Some(hwnd), WM_DESKTOP_LOST, WM_DESKTOP_LOST, PM_REMOVE).as_bool()
+        };
+        // Our own destroy is not a loss.
+        let ours = create_monitor_window(&host, rect).unwrap();
+        destroy_monitor_window(ours);
+        assert!(!pending(notify), "own destroy reported as lost");
+        // The parent going away takes our window with it: report it.
+        let _child = create_monitor_window(&host, rect).unwrap();
+        unsafe { DestroyWindow(parent).unwrap() };
+        assert!(pending(notify), "loss not reported");
+        unsafe { let _ = DestroyWindow(notify); }
+    }
 
     #[test]
     fn host_coords_offset_negative_origin() {
