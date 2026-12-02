@@ -1,0 +1,138 @@
+# Livepaper verification — December 2026
+
+Test machine: Windows 11 Pro (build 26300), NVIDIA GeForce RTX 5060, Intel UHD 770 (no outputs).
+Main monitor Acer XV272U 2560×1440 @ 200 Hz (DisplayPort, RTX 5060). The secondary Acer
+H226HQL (1920×1080 @ 60 Hz, HDMI, RTX 5060) was **off** during these runs, so every
+measurement below is single-monitor.
+
+Legend: **Measured** = done and read by the builder on this machine. **Your check** = needs
+hands on the machine (display switching, sleep, sign-out, a fullscreen game, the tray UI);
+the steps are written so you can do them in a few minutes each.
+
+## 1. Build and tests
+
+**Measured.** `cargo test --workspace`: 119 passed, 0 failed (livepaper 64, livepaper-analyze
+31, livepaper-core 24). `cargo build --workspace --release`: clean.
+`livepaper.exe` is 739 KB and `livepaper-analyze.exe` is 409 KB.
+
+## 2. §6 targets (1080p30 H.264 clip, hardware decode)
+
+Clip: 1920×1080, 30 fps, H.264 at 8 Mbps, 10 s loop. It has a detailed scrolling pattern and
+a hard cut every 3 s, written by `record_sample make-clip`. It played on Monitor 1 (1440p
+@ 200 Hz) behind the icons.
+
+Two tools were used, because the tray app pauses whenever a maximized window covers the
+monitor, and on this machine one always did:
+
+- **5-minute telemetry recording:** `record_sample` (the same playback code, without the
+  visibility pausing, plus the telemetry recorder). It was analyzed with
+  `livepaper-analyze report`.
+- **Memory and CPU without the recorder:** a playback-only build of the same code, sampled
+  externally once a second for 20 s.
+
+| Target (§6) | Measured | Result |
+|---|---|---|
+| CPU < 1 % of the machine while playing | 0.24 % (953 ms of CPU in 20 s; 4.8 % of one core). The telemetry run shows 0.2 %. | **Met** |
+| Frames shown per second = video fps | 30.0 per second on the 200 Hz monitor, 0 dropped in 5 minutes (2,999 samples) | **Met** |
+| GPU in low single digits (ours + our share of dwm) | 2.8 % total: Livepaper process 2.3 % (Video Decode 1.6 %, 3D 0.7 %), compositor 0.5 % | **Met** |
+| Working set < 60 MB while playing | **91 MB** on average, 99 MB peak, without the recorder (100 MB with it) | **Missed** |
+| Lower after a pause trim | 76–87 MB right after pausing, **1 MB** after the 60 s trim | **Met** |
+| 0 % CPU with no wake-ups while paused | Tray app, paused: 16 ms of CPU in 60 s, and 16 ms in each later 60 s. All Livepaper threads (UI and playback) used 0 ms. Over 180 s, one unnamed pool thread (OS or driver) used one 15.6 ms scheduler tick. Covered by a maximized window: 0 ms in 30 s. | **Met for our threads**; residual OS/driver tick noted |
+| Resume within 100 ms | Not measured with a timer. | Your check 4/6 (by eye) |
+| One ↔ two monitors within 2 s | Not measured: the secondary monitor was off. | Your checks 9–10 |
+
+**Why the working set is above target:** the GPU path keeps a D3D11 device, the NVIDIA user-mode
+driver and the hardware decoder's surface pool resident. The tray app idles at about 15 MB
+when nothing is assigned, so most of the 91 MB comes from the device and decoder. Cutting it
+further means fewer decoder surfaces, or sharing one device across monitors on the same GPU
+(it already does that). It was left as a measured miss rather than tuned without data.
+
+The analyzer found one spike, at 0.00–0.25 s: Video Decode at 3.0 %, from the keyframe,
+a bitrate burst and the loop seam. The three hard cuts are marked as scene changes, but
+none of them raised GPU use above the spike threshold.
+
+## 3. Fallbacks (any GPU / any CPU)
+
+**Measured.** Each run used the same 1080p30 clip for 15 s through `record_sample`, with
+`LIVEPAPER_FORCE` set. The telemetry flags were counted in each recording.
+
+| Path | Frames/s | Dropped | CPU (machine) | GPU (ours + dwm) | Working set | Flags in telemetry |
+|---|---|---|---|---|---|---|
+| Hardware decode (default) | 30.0 | 0 | 0.2 % | 2.8 % | 91 MB* | none (correct) |
+| `shader`: video processor replaced by the pixel-shader fallback | 29.9 | 0 | 0.1 % | 2.4 % | 98 MB | none (correct: still hardware decode) |
+| `software`: CPU decode, GPU presents | 29.9 | 1 | 1.7 % | 3.6 % | **306 MB** | CPU decode in 149/149 samples |
+| `warp`: CPU decode and CPU rendering (no usable GPU) | 29.9 | 6 | 6.9 % | 0 % | **302 MB** | CPU decode + WARP in 149/149 samples |
+
+\* Without the recorder. The other rows include it, which adds about 8 MB.
+
+All three fallbacks play smoothly and report themselves. The CPU-decoding tooltip line and the
+one-time notification follow the recorded flags; those are covered by unit tests and are
+your check 1 on screen.
+
+**Finding:** CPU decode uses about 300 MB of working set (370 MB private). This is the
+Windows software H.264 decoder: it keeps a frame buffer per worker thread, and this CPU has
+many threads. §6 sets no memory target for the CPU path, but it is worth fixing. The likely
+fix is to cap the decoder's worker threads (`CODECAPI_AVDecNumWorkerThreads`) when Livepaper
+falls back to CPU decoding.
+
+## 4. Desktop safety matrix
+
+The builder's runs used the release `livepaper.exe` with a separate test config (its own
+`APPDATA`/`LOCALAPPDATA`, so your settings were not touched). Quit used the same Windows
+shutdown message that sign-out sends. "Windows" means Livepaper's wallpaper windows behind
+the icons, counted across the whole desktop.
+
+| Case | Result | |
+|---|---|---|
+| Quit (shutdown message) while playing | Exits in 55–66 ms; 0 windows left; no crash.log | **Measured** |
+| Quit while paused | Exits in 32–60 ms; 0 windows left | **Measured** |
+| `taskkill /f` while playing, then relaunch | 1 window before; 0 after the kill (Windows removes them with the process); relaunch has 1 window; it repaints the wallpaper on startup; clean quit | **Measured** (whether a stale frame was visible between kill and relaunch needs eyes) |
+| Corrupt `.mp4` configured | App stays up, 0 windows (monitor left as normal wallpaper), clean quit, no crash.log | **Measured** |
+| Configured file deleted, app restarted | Same: stays up, 0 windows, clean quit, no crash.log | **Measured** |
+| Topology burst (simulated display changes) | One rebuild per burst (500 ms debounce) | **Measured** earlier (Task 15) |
+| Quit from the tray menu | | Your check 13 |
+| Sign out | | Your check 14 |
+| Restart Explorer while playing | | Your check 11 |
+| Win+P single ↔ extend ↔ duplicate | | Your check 9 |
+| Monitor 2 power off/on | | Your check 10 |
+| Sleep / resume | | Your check 12 |
+| Lock / unlock | | Your check 8 |
+
+**Not covered by the builder's runs:** two monitors, and anything that needs the screen
+watched. The builder had no screen access, so nothing was checked by eye.
+
+## 5. Your checks
+
+These need you at the machine. Build once with `cargo build --release`, then run
+`target\release\livepaper.exe` (the build output folder in this project). For each, the
+expected result is in bold. If one fails, note what you saw.
+
+1. **Tray and menu.** Hover the tray icon (it may be in the overflow ˄ area). Right-click it.
+   **The menu lists only the monitors that are on, "Same file on all monitors…" appears only
+   with two monitors, and Win+B → arrow keys → Enter (or the Menu key) opens and operates it.
+   Narrator reads every item.**
+2. **Choose a video** for Monitor 1. **It plays behind the desktop icons.** Switch Fill/Fit.
+   **The change shows immediately.**
+3. **Choose a GIF.** **A "Converting GIF to video…" notification appears, then it plays.**
+4. **Left-click the icon.** **Playback pauses; left-click again resumes.** The tooltip says
+   "Livepaper — paused" / "playing on 1 monitor".
+5. **Second launch.** Start `livepaper.exe` again while it runs. **The tray menu opens at the
+   cursor; no second icon appears.**
+6. **Covered = paused.** With a video playing, maximize a window on that monitor.
+   **Task Manager shows Livepaper at 0 % CPU; restoring the window resumes playback at once.**
+   Minimize everything (Win+D): **it plays.**
+7. **Fullscreen game or video** on that monitor: **paused**. **NVIDIA overlay (Alt+Z): still playing.**
+8. **Win+L**, then unlock: **paused while locked, plays after unlocking.**
+9. **Two monitors.** Turn on the secondary monitor and set a different video on Monitor 2.
+   Win+P → *PC screen only*: **within 2 s Monitor 1 keeps playing and the menu shows one
+   monitor.** Win+P → *Extend*: **Monitor 2 resumes its own video within 2 s.**
+   Win+P → *Duplicate*: **one wallpaper.** No black areas at any point.
+10. **Monitor 2 power off/on** (button on the monitor): **same as 9.**
+11. **Restart Explorer** (Task Manager → Windows Explorer → Restart): **the icon comes back
+    and the wallpaper plays again within a couple of seconds.**
+12. **Sleep, then wake:** **plays.**
+13. **Quit** from the tray: **normal wallpaper, no black, and the process is gone in Task Manager.**
+14. **Sign out and back in** with Livepaper running: **normal desktop; no error.**
+15. **Record telemetry ▸ Monitor 1 only** (with two monitors): **Monitor 2 freezes on its last
+    frame while recording and resumes after Stop**; a "Telemetry saved" notification names the
+    file; `livepaper-analyze report <file>` writes an HTML report next to it.
