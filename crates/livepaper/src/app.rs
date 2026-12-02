@@ -43,6 +43,12 @@ const WM_WTSSESSION_CHANGE_: u32 = 0x02B1;
 /// While recording, check this often whether the recorder stopped by itself.
 const RECORDING_CHECK_MS: u32 = 60_000;
 const TIMER_RECORDING: usize = 3;
+/// Once playback has been set up and is showing frames, hand back the memory that
+/// only setup touched (decoder and driver initialisation). Playback itself keeps
+/// about 15 MB resident at 1080p; without this the setup pages stay counted at
+/// 80–90 MB until Windows runs short of memory.
+const SETTLE_TRIM_MS: u32 = 5_000;
+const TIMER_SETTLE: usize = 4;
 
 /// Tray notifications (NOTIFYICON_VERSION_4): left click / keyboard select.
 const NIN_SELECT: u32 = WM_USER;
@@ -353,6 +359,11 @@ impl App {
                 }
             }
         }
+        if !self.threads.is_empty() {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_SETTLE, SETTLE_TRIM_MS, None);
+            }
+        }
         self.send_pauses(true);
         self.update_tooltip();
     }
@@ -406,6 +417,13 @@ impl App {
                 let _ = KillTimer(Some(self.hwnd), TIMER_TRIM);
                 self.trimmed = false;
             }
+        }
+    }
+
+    fn on_settle_timer(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_SETTLE);
+            let _ = K32EmptyWorkingSet(GetCurrentProcess());
         }
     }
 
@@ -799,6 +817,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER if wp.0 == TIMER_TRIM => {
             with_app(|a| a.on_trim_timer());
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_SETTLE => {
+            with_app(|a| a.on_settle_timer());
             LRESULT(0)
         }
         WM_TIMER if wp.0 == TIMER_TOPOLOGY => {
