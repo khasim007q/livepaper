@@ -35,6 +35,8 @@ fn open(path: &Path, w: u32, h: u32, bitrate: u32, hardware: bool) -> windows::c
         MFCreateAttributes(&mut attrs, 2)?;
         let attrs = attrs.expect("MFCreateAttributes returned no attributes");
         attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hardware as u32)?;
+        // Don't infer the container from the extension: callers write to temp names.
+        attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
         let url = wide(path);
         let writer = MFCreateSinkWriterFromURL(PCWSTR(url.as_ptr()), None, &attrs)?;
         let out = video_type(&MFVideoFormat_H264, w, h)?;
