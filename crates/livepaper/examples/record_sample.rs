@@ -3,7 +3,8 @@
 //!
 //! `cargo run -p livepaper --release --example record_sample -- <video> [seconds] [out-dir]`
 //!
-//! With `make-clip` as the video it first writes a 10 s 1280×720 test clip.
+//! With `make-clip` as the video it first writes a 10 s 1080p30 H.264 test clip
+//! (moving detailed pattern at 8 Mbps, a hard cut every 3 s).
 
 use livepaper::platform::windows::playback::{self, Assignment, PlaybackCmd, SendHwnd, StatsTable};
 use livepaper::platform::windows::telemetry::Recorder;
@@ -24,8 +25,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _mf = livepaper_core::media::MfRuntime::start()?;
     let video = if video == "make-clip" {
         std::fs::create_dir_all(&out)?;
-        let p = out.join("test-clip.mp4");
-        livepaper_core::media::testutil::make_test_video(&p, 1280, 720, 300, 30)?;
+        let p = out.join("test-clip-1080p30.mp4");
+        make_clip(&p)?;
         p
     } else {
         PathBuf::from(video)
@@ -56,4 +57,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     desktop::repaint_wallpaper();
     println!("Saved {}", path.display());
     Ok(())
+}
+
+/// 10 s of 1920×1080 at 30 fps: a scrolling, detailed pattern that inverts every 3 s.
+fn make_clip(path: &std::path::Path) -> windows::core::Result<()> {
+    let (w, h) = (1920u32, 1080u32);
+    let mut wr = livepaper_core::media::Mp4Writer::create(path, w, h, 8_000_000)?;
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    for i in 0..300u32 {
+        let invert = (i / 90) % 2 == 1;
+        for y in 0..h {
+            for x in 0..w {
+                let o = ((y * w + x) * 4) as usize;
+                let (r, g, b) = (((x + i * 8) & 255) as u8, ((y + i * 4) & 255) as u8, (((x ^ y) + i * 2) & 255) as u8);
+                let px = if invert { [255 - b, 255 - g, 255 - r, 255] } else { [b, g, r, 255] };
+                buf[o..o + 4].copy_from_slice(&px);
+            }
+        }
+        wr.write_frame(&buf, w * 4, i as i64 * 1_000_000 / 30, 33_333)?;
+    }
+    wr.finish()
 }
