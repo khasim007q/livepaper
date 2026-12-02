@@ -46,6 +46,8 @@ name = "livepaper-analyze"
 version = "0.1.0"
 dependencies = [
  "livepaper-core",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]
