@@ -11,8 +11,8 @@ the steps are written so you can do them in a few minutes each.
 
 ## 1. Build and tests
 
-**Measured.** `cargo test --workspace`: 119 passed, 0 failed (livepaper 64, livepaper-analyze
-31, livepaper-core 24). `cargo build --workspace --release`: clean.
+**Measured.** `cargo test --workspace`: 126 passed, 0 failed (livepaper 70, livepaper-analyze
+32, livepaper-core 24), after the final-review fixes. `cargo build --workspace --release`: clean.
 `livepaper.exe` is 739 KB and `livepaper-analyze.exe` is 409 KB.
 
 ## 2. §6 targets (1080p30 H.264 clip, hardware decode)
@@ -89,7 +89,7 @@ the icons, counted across the whole desktop.
 | `taskkill /f` while playing, then relaunch | 1 window before; 0 after the kill (Windows removes them with the process); relaunch has 1 window; it repaints the wallpaper on startup; clean quit | **Measured** (whether a stale frame was visible between kill and relaunch needs eyes) |
 | Corrupt `.mp4` configured | App stays up, 0 windows (monitor left as normal wallpaper), clean quit, no crash.log | **Measured** |
 | Configured file deleted, app restarted | Same: stays up, 0 windows, clean quit, no crash.log | **Measured** |
-| Topology burst (simulated display changes) | One rebuild per burst (500 ms debounce) | **Measured** earlier (Task 15) |
+| Topology burst (simulated display changes) | One rebuild per burst (500 ms debounce) | **Measured** earlier (Task 12) |
 | Quit from the tray menu | | Your check 13 |
 | Sign out | | Your check 14 |
 | Restart Explorer while playing | | Your check 11 |

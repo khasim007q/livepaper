@@ -179,6 +179,7 @@ struct Dec {
 }
 
 struct State {
+    adapter: AdapterId,
     gpu: super::gpu::Gpu,
     mons: HashMap<String, Mon>,
     decs: HashMap<PathBuf, Dec>,
@@ -187,24 +188,28 @@ struct State {
     start: Instant,
 }
 
+/// The largest monitor showing `file`: decoders scale CPU output down to this.
+fn max_out_for(mons: &HashMap<String, Mon>, file: &Path) -> (u32, u32) {
+    mons.values().filter(|m| m.file == file).fold((0, 0), |acc, m| (acc.0.max(m.size.0), acc.1.max(m.size.1)))
+}
+
 fn now_us(start: Instant) -> i64 {
     start.elapsed().as_micros() as i64
 }
 
 fn run(adapter: AdapterId, rx: Receiver<PlaybackCmd>, wake: Arc<OwnedHandle>, stats: StatsTable, notify: Box<dyn Fn(PlaybackEvent) + Send>, warp: Arc<AtomicBool>) {
     let Ok(_mf) = MfRuntime::start() else { return };
-    let Ok(gpu) = create_gpu(adapter) else { return };
-    warp.store(gpu.kind == GpuKind::Warp, Ordering::Relaxed);
+    let Ok(mut st) = State::new(adapter, stats, notify) else { return };
+    warp.store(st.gpu.kind == GpuKind::Warp, Ordering::Relaxed);
     let timer = match unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) } {
         Ok(t) => OwnedHandle(t),
         Err(_) => OwnedHandle(unsafe { CreateWaitableTimerW(None, false, None) }.expect("waitable timer")),
     };
     // DXGI signals this event when a window's occlusion status changes.
     let occl_event = OwnedHandle(unsafe { CreateEventW(None, false, false, None) }.expect("CreateEventW"));
-    let factory: Option<IDXGIFactory2> = gpu.device.cast::<IDXGIDevice>().ok().and_then(|d| unsafe { d.GetAdapter().ok()?.GetParent().ok() });
+    let factory: Option<IDXGIFactory2> = st.gpu.device.cast::<IDXGIDevice>().ok().and_then(|d| unsafe { d.GetAdapter().ok()?.GetParent().ok() });
     let occl_cookie = factory.as_ref().and_then(|f| unsafe { f.RegisterOcclusionStatusEvent(occl_event.0).ok() });
 
-    let mut st = State { gpu, mons: HashMap::new(), decs: HashMap::new(), stats, notify, start: Instant::now() };
     'outer: loop {
         // Drain commands.
         while let Ok(cmd) = rx.try_recv() {
@@ -217,7 +222,14 @@ fn run(adapter: AdapterId, rx: Receiver<PlaybackCmd>, wake: Arc<OwnedHandle>, st
                 }
             }
         }
-        let next_wake = st.step();
+        let mut next_wake = st.step();
+        if st.device_removed() {
+            // Driver update, TDR or GPU reset: start over on a fresh device.
+            if st.recreate_gpu().is_ok() {
+                warp.store(st.gpu.kind == GpuKind::Warp, Ordering::Relaxed);
+                next_wake = st.step();
+            }
+        }
         match next_wake {
             Some(t) => {
                 let rel_100ns = ((t - now_us(st.start)).max(0) * 10).max(1);
@@ -234,8 +246,15 @@ fn run(adapter: AdapterId, rx: Receiver<PlaybackCmd>, wake: Arc<OwnedHandle>, st
         let r = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
         if r.0 == WAIT_OBJECT_0.0 + 2 {
             // Visibility may have returned: try presenting again.
+            let mut was_occluded = Vec::new();
             for m in st.mons.values_mut() {
+                if m.occluded {
+                    was_occluded.push(m.file.clone());
+                }
                 m.occluded = false;
+            }
+            for f in was_occluded {
+                st.redraw_stills(Some(&f));
             }
             st.refresh_decoder_pauses();
         }
@@ -252,7 +271,75 @@ fn run(adapter: AdapterId, rx: Receiver<PlaybackCmd>, wake: Arc<OwnedHandle>, st
 }
 
 impl State {
+    fn new(adapter: AdapterId, stats: StatsTable, notify: Box<dyn Fn(PlaybackEvent) + Send>) -> windows::core::Result<State> {
+        let gpu = create_gpu(adapter)?;
+        Ok(State { adapter, gpu, mons: HashMap::new(), decs: HashMap::new(), stats, notify, start: Instant::now() })
+    }
+
+    /// True after a driver update, TDR or GPU reset: every resource on the device is dead.
+    fn device_removed(&self) -> bool {
+        unsafe { self.gpu.device.GetDeviceRemovedReason() }.is_err()
+    }
+
+    /// Replaces the device and rebuilds every presenter and decoder on it, keeping
+    /// each monitor's file, fit and pause reasons. Playback restarts from the start.
+    fn recreate_gpu(&mut self) -> windows::core::Result<()> {
+        let gpu = create_gpu(self.adapter)?;
+        let mut list = Vec::new();
+        let mut reasons = HashMap::new();
+        // Presenters and decoders hold the old device's resources: drop them first.
+        for (id, m) in self.mons.drain() {
+            reasons.insert(id.clone(), m.reasons);
+            list.push(Assignment { monitor_id: id, hwnd: m.hwnd, size: m.size, file: m.file, fit: m.fit });
+        }
+        self.decs.clear();
+        self.gpu = gpu;
+        self.assign_inner(list);
+        for (id, r) in reasons {
+            if let Some(m) = self.mons.get_mut(&id) {
+                m.reasons = r;
+            }
+        }
+        self.refresh_decoder_pauses();
+        Ok(())
+    }
+
+    /// Lets still images (single-frame videos) be presented again: after a change
+    /// of monitors, fit or visibility. `None` = every decoder.
+    fn redraw_stills(&mut self, file: Option<&Path>) {
+        for (f, d) in self.decs.iter_mut() {
+            if file.is_none_or(|x| x == f) {
+                d.static_shown = false;
+            }
+        }
+    }
+
+    /// Stops a decoder that hit an error mid-playback and reports it, unless the
+    /// device is gone (then the GPU is recreated instead; the file is fine).
+    fn fail_decoder(&mut self, file: &Path, error: String) {
+        if let Some(d) = self.decs.get_mut(file) {
+            d.failed = true;
+        }
+        if self.device_removed() {
+            return;
+        }
+        for (id, _) in self.mons.iter().filter(|(_, m)| m.file == file) {
+            (self.notify)(PlaybackEvent::Error { monitor_id: id.clone(), file: file.to_path_buf(), error: error.clone() });
+        }
+    }
+
     fn assign(&mut self, list: Vec<Assignment>) {
+        if self.device_removed() {
+            let _ = self.recreate_gpu();
+        }
+        self.assign_inner(list);
+        if self.device_removed() {
+            // Lost while setting up: what failed was the device, not the files.
+            let _ = self.recreate_gpu();
+        }
+    }
+
+    fn assign_inner(&mut self, list: Vec<Assignment>) {
         let keep: HashSet<String> = list.iter().map(|a| a.monitor_id.clone()).collect();
         let gone: Vec<String> = self.mons.keys().filter(|k| !keep.contains(*k)).cloned().collect();
         {
@@ -288,7 +375,9 @@ impl State {
             let presenter = match Presenter::for_hwnd(&self.gpu, a.hwnd.0, a.size, false) {
                 Ok(p) => Some(p),
                 Err(e) => {
-                    (self.notify)(PlaybackEvent::Error { monitor_id: a.monitor_id.clone(), file: a.file.clone(), error: e.message() });
+                    if !self.device_removed() {
+                        (self.notify)(PlaybackEvent::Error { monitor_id: a.monitor_id.clone(), file: a.file.clone(), error: e.message() });
+                    }
                     None
                 }
             };
@@ -305,11 +394,7 @@ impl State {
             if self.decs.contains_key(&file) {
                 continue;
             }
-            let max_out = self
-                .mons
-                .values()
-                .filter(|m| m.file == file)
-                .fold((0, 0), |acc, m| (acc.0.max(m.size.0), acc.1.max(m.size.1)));
+            let max_out = max_out_for(&self.mons, &file);
             match Decoder::open(&file, &self.gpu, max_out, false) {
                 Ok(decoder) => {
                     let now = now_us(self.start);
@@ -331,7 +416,11 @@ impl State {
                     );
                 }
                 Err(e) => {
+                    let lost = self.device_removed();
                     for (id, m) in self.mons.iter_mut().filter(|(_, m)| m.file == file) {
+                        if lost {
+                            continue; // the device failed, not the file
+                        }
                         (self.notify)(PlaybackEvent::Error { monitor_id: id.clone(), file: file.clone(), error: e.to_string() });
                         if let Some(p) = &mut m.presenter {
                             let _ = p.fill([0.0, 0.0, 0.0, 1.0]);
@@ -352,13 +441,23 @@ impl State {
                 m.reported_path = true;
             }
         }
+        // Monitors, sizes or fit may have changed: still images must be drawn again.
+        self.redraw_stills(None);
         self.refresh_decoder_pauses();
     }
 
     fn set_pause(&mut self, id: &str, reasons: PauseReasons) {
+        let mut shown_again = None;
         if let Some(m) = self.mons.get_mut(id) {
+            let was_paused = m.paused();
             m.reasons = reasons;
             m.stats.paused.store(m.paused(), Ordering::Relaxed);
+            if was_paused && !m.paused() {
+                shown_again = Some(m.file.clone());
+            }
+        }
+        if let Some(f) = shown_again {
+            self.redraw_stills(Some(&f));
         }
         self.refresh_decoder_pauses();
     }
@@ -401,8 +500,8 @@ impl State {
             if d.cur.is_none() {
                 d.cur = match d.read() {
                     Ok(f) => f,
-                    Err(_) => {
-                        d.failed = true;
+                    Err(e) => {
+                        self.fail_decoder(file, e.message());
                         return None;
                     }
                 };
@@ -411,8 +510,16 @@ impl State {
             if d.next.is_none() && !d.is_static {
                 match d.read_ahead() {
                     Ok(()) => {}
-                    Err(_) => {
-                        d.failed = true;
+                    Err(ReadAhead::CantRewind) => {
+                        // Some containers can't seek: open the file again instead.
+                        let reopened = Decoder::open(file, &self.gpu, max_out_for(&self.mons, file), false).map_err(|e| e.to_string()).and_then(|dec| d.continue_with(dec).map_err(|e| e.message()));
+                        if let Err(e) = reopened {
+                            self.fail_decoder(file, e);
+                            return None;
+                        }
+                    }
+                    Err(ReadAhead::Read(e)) => {
+                        self.fail_decoder(file, e.message());
                         return None;
                     }
                 }
@@ -473,6 +580,19 @@ impl State {
     }
 }
 
+/// Why the look-ahead frame couldn't be read.
+enum ReadAhead {
+    Read(windows::core::Error),
+    /// The end was reached but the file can't seek back to the start.
+    CantRewind,
+}
+
+impl From<windows::core::Error> for ReadAhead {
+    fn from(e: windows::core::Error) -> Self {
+        ReadAhead::Read(e)
+    }
+}
+
 impl Dec {
     fn read(&mut self) -> windows::core::Result<Option<DecodedFrame>> {
         let f = self.decoder.next()?;
@@ -484,7 +604,7 @@ impl Dec {
 
     /// Fills `next`, rewinding at the end of the video so the first frame of the
     /// next loop is decoded before the last frame of this one is due.
-    fn read_ahead(&mut self) -> windows::core::Result<()> {
+    fn read_ahead(&mut self) -> Result<(), ReadAhead> {
         if let Some(f) = self.read()? {
             self.next = Some(f);
             return Ok(());
@@ -496,7 +616,22 @@ impl Dec {
             self.is_static = true;
             return Ok(());
         }
-        self.decoder.rewind()?;
+        if self.decoder.rewind().is_err() {
+            return Err(ReadAhead::CantRewind);
+        }
+        self.frames_this_loop = 0;
+        self.next = self.read()?;
+        self.next_wraps = self.next.is_some();
+        if self.next.is_none() {
+            self.is_static = true;
+        }
+        Ok(())
+    }
+
+    /// Continues the loop from the start of a freshly opened `decoder` (for files
+    /// that can't rewind), as if the old one had rewound.
+    fn continue_with(&mut self, decoder: Decoder) -> windows::core::Result<()> {
+        self.decoder = decoder;
         self.frames_this_loop = 0;
         self.next = self.read()?;
         self.next_wraps = self.next.is_some();
@@ -664,6 +799,71 @@ pub(crate) mod tests {
         let rig = Rig::new(1, &clip(1));
         pump_for(Duration::from_secs(1));
         assert_eq!(presented(&rig.stat("m0")), 1);
+    }
+
+    #[test]
+    fn still_frame_redrawn_after_resume_and_fit_change() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let file = clip(1);
+        let rig = Rig::new(1, &file);
+        pump_for(Duration::from_secs(1));
+        let s = rig.stat("m0");
+        assert_eq!(presented(&s), 1);
+        // Covered at the moment it was shown, then uncovered: draw it again.
+        rig.handle().send(PlaybackCmd::SetPause { monitor_id: "m0".into(), reasons: PauseReasons::USER });
+        pump_for(Duration::from_millis(100));
+        rig.handle().send(PlaybackCmd::SetPause { monitor_id: "m0".into(), reasons: PauseReasons::default() });
+        pump_for(Duration::from_millis(300));
+        assert_eq!(presented(&s), 2, "not redrawn after resume");
+        // Fill → Fit (also how a second monitor joins): draw it again.
+        rig.handle().send(PlaybackCmd::Assign(vec![Assignment { monitor_id: "m0".into(), hwnd: SendHwnd(rig.windows[0]), size: (320, 180), file: file.clone(), fit: FitMode::Fit }]));
+        pump_for(Duration::from_millis(300));
+        assert_eq!(presented(&s), 3, "not redrawn after fit change");
+    }
+
+    #[test]
+    fn gpu_recreated_after_device_loss_keeps_playing() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let file = clip(90);
+        let _mf = MfRuntime::start().unwrap();
+        let ms = monitors::enumerate().unwrap();
+        let primary = ms.iter().find(|m| m.primary).unwrap();
+        let host = desktop::attach().unwrap();
+        let r = Rect { left: primary.rect.left, top: primary.rect.top, right: primary.rect.left + 320, bottom: primary.rect.top + 180 };
+        let hwnd = desktop::create_monitor_window(&host, r).unwrap();
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let e2 = errors.clone();
+        let notify = Box::new(move |e: PlaybackEvent| {
+            if let PlaybackEvent::Error { error, .. } = e {
+                e2.lock().unwrap().push(error);
+            }
+        });
+        let mut st = State::new(primary.adapter, StatsTable::default(), notify).unwrap();
+        st.assign(vec![Assignment { monitor_id: "m0".into(), hwnd: SendHwnd(hwnd), size: (320, 180), file: file.clone(), fit: FitMode::Fill }]);
+        let run_for = |st: &mut State, d: Duration| {
+            let end = Instant::now() + d;
+            while Instant::now() < end {
+                st.step();
+                pump_for(Duration::from_millis(5));
+            }
+        };
+        run_for(&mut st, Duration::from_millis(500));
+        let s = st.stats.read().unwrap()["m0"].clone();
+        let n0 = presented(&s);
+        assert!(n0 > 5, "not playing before: {n0}");
+        let old = st.gpu.device.as_raw();
+        st.recreate_gpu().unwrap();
+        assert_ne!(st.gpu.device.as_raw(), old, "same device");
+        run_for(&mut st, Duration::from_millis(500));
+        assert!(presented(&s) > n0 + 5, "stopped after recreating the GPU");
+        // Pause reasons survive a recreate.
+        st.set_pause("m0", PauseReasons::USER);
+        st.recreate_gpu().unwrap();
+        assert!(st.mons["m0"].paused());
+        assert!(errors.lock().unwrap().is_empty(), "{:?}", errors.lock().unwrap());
+        drop(st);
+        desktop::destroy_monitor_window(hwnd);
+        desktop::repaint_wallpaper();
     }
 
     #[test]
