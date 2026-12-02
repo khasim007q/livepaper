@@ -10,6 +10,7 @@ use crate::platform::windows::events::*;
 use crate::platform::windows::monitors::{self, AdapterId, MonitorInfo};
 use crate::platform::windows::playback::{self, Assignment, PlaybackCmd, PlaybackEvent, PlaybackHandle, SendHwnd, StatsTable};
 use crate::platform::windows::tray::{self, Tray};
+use crate::platform::windows::visibility::{self, Visibility};
 use crate::platform::windows::{desktop, gif, shell};
 use crate::reconcile::{ThreadAction, diff_threads, plan_assignments};
 use crate::ui_model::{self, MenuCmd, MonitorStatus, MonitorView, PauseReasons};
@@ -24,6 +25,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -31,6 +34,9 @@ const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
 const TOPOLOGY_DEBOUNCE_MS: u32 = 500;
 /// `WM_DEVICECHANGE`: a device was added or removed.
 const DBT_DEVNODES_CHANGED: usize = 0x0007;
+/// Trim the working set once everything has been paused this long.
+const TRIM_AFTER_MS: u32 = 60_000;
+const WM_WTSSESSION_CHANGE_: u32 = 0x02B1;
 
 /// Tray notifications (NOTIFYICON_VERSION_4): left click / keyboard select.
 const NIN_SELECT: u32 = WM_USER;
@@ -75,8 +81,17 @@ pub struct App {
     windows: HashMap<String, (HWND, livepaper_core::geometry::Rect)>,
     threads: HashMap<AdapterId, PlaybackHandle>,
     stats: StatsTable,
-    /// Per-monitor pause reasons other than the user pause.
+    /// Per-monitor pause reasons (covered, fullscreen app, telemetry isolation).
     reasons: HashMap<String, PauseReasons>,
+    /// Pause reasons for every monitor (locked, display off, battery saver).
+    global: PauseReasons,
+    display_off: bool,
+    suspended: bool,
+    /// What each monitor's thread was last told, so unchanged reasons aren't resent.
+    sent: HashMap<String, PauseReasons>,
+    trimmed: bool,
+    visibility: Option<Visibility>,
+    os: Option<OsNotifications>,
     events: Arc<Mutex<VecDeque<PlaybackEvent>>>,
     gif_tx: Sender<GifDone>,
     gif_rx: Receiver<GifDone>,
@@ -116,6 +131,13 @@ pub fn run() -> windows::core::Result<()> {
         threads: HashMap::new(),
         stats: StatsTable::default(),
         reasons: HashMap::new(),
+        global: PauseReasons::default(),
+        display_off: false,
+        suspended: false,
+        sent: HashMap::new(),
+        trimmed: false,
+        visibility: None,
+        os: None,
         events: Arc::new(Mutex::new(VecDeque::new())),
         gif_tx,
         gif_rx,
@@ -150,6 +172,8 @@ impl App {
         }
         self.refresh_monitors();
         self.apply();
+        self.visibility = Some(Visibility::install(self.hwnd));
+        self.os = Some(OsNotifications::register(self.hwnd));
         if !self.cfg.first_run_done {
             let _ = shell::ensure_start_menu_shortcut();
             self.tray.notify("Livepaper", FIRST_RUN_TEXT);
@@ -259,7 +283,7 @@ impl App {
                 }
             }
         }
-        self.send_pauses();
+        self.send_pauses(true);
         self.update_tooltip();
     }
 
@@ -274,16 +298,87 @@ impl App {
 
     fn reasons_for(&self, id: &str) -> PauseReasons {
         let mut r = self.reasons.get(id).copied().unwrap_or_default();
+        r.insert(self.global);
         r.set(PauseReasons::USER, self.cfg.paused);
         r
     }
 
-    fn send_pauses(&self) {
+    /// Tells threads about pause reasons that changed (all of them when orce,
+    /// e.g. after new assignments).
+    fn send_pauses(&mut self, force: bool) {
+        if force {
+            self.sent.clear();
+        }
+        let mut changed = Vec::new();
         for m in &self.monitors {
-            if let Some(h) = self.threads.get(&m.adapter) {
-                h.send(PlaybackCmd::SetPause { monitor_id: m.id.clone(), reasons: self.reasons_for(&m.id) });
+            let r = self.reasons_for(&m.id);
+            if self.threads.contains_key(&m.adapter) && self.sent.get(&m.id) != Some(&r) {
+                changed.push((m.adapter, m.id.clone(), r));
             }
         }
+        for (adapter, id, reasons) in changed {
+            if let Some(h) = self.threads.get(&adapter) {
+                h.send(PlaybackCmd::SetPause { monitor_id: id.clone(), reasons });
+            }
+            self.sent.insert(id, reasons);
+        }
+        self.update_trim_timer();
+    }
+
+    /// After everything has been paused for a minute, give memory back once.
+    fn update_trim_timer(&mut self) {
+        let playing_ids: Vec<&String> = self.windows.keys().collect();
+        let all_paused = !playing_ids.is_empty() && playing_ids.iter().all(|id| !self.reasons_for(id).is_empty());
+        unsafe {
+            if all_paused && !self.trimmed {
+                SetTimer(Some(self.hwnd), TIMER_TRIM, TRIM_AFTER_MS, None);
+            } else if !all_paused {
+                let _ = KillTimer(Some(self.hwnd), TIMER_TRIM);
+                self.trimmed = false;
+            }
+        }
+    }
+
+    fn on_trim_timer(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_TRIM);
+            let _ = K32EmptyWorkingSet(GetCurrentProcess());
+        }
+        self.trimmed = true;
+    }
+
+    /// Re-checks which monitors are covered by a window or a fullscreen app.
+    fn on_visibility(&mut self) {
+        visibility::clear_pending();
+        let snaps = visibility::snapshot_windows();
+        let works: Vec<(String, livepaper_core::geometry::Rect)> = self.monitors.iter().map(|m| (m.id.clone(), m.work)).collect();
+        let covered = visibility::covered_monitors(&snaps, &works);
+        let fullscreen = visibility::fullscreen_app_monitor();
+        for m in &self.monitors {
+            let r = self.reasons.entry(m.id.clone()).or_default();
+            r.set(PauseReasons::COVERED, covered.contains(&m.id));
+            r.set(PauseReasons::FULLSCREEN_APP, fullscreen.as_deref() == Some(m.gdi_name.as_str()));
+        }
+        self.send_pauses(false);
+        self.update_tooltip();
+    }
+
+    fn on_os_event(&mut self, e: OsEvent) {
+        match e {
+            OsEvent::Locked(on) => self.global.set(PauseReasons::LOCKED, on),
+            OsEvent::DisplayOff(on) => self.display_off = on,
+            OsEvent::BatterySaver(on) => self.global.set(PauseReasons::BATTERY_SAVER, on),
+            OsEvent::Suspended(on) => {
+                self.suspended = on;
+                if !on {
+                    // Devices may have been reset while asleep.
+                    self.on_topology_changed();
+                }
+            }
+        }
+        self.global.set(PauseReasons::DISPLAY_OFF, self.display_off || self.suspended);
+        self.send_pauses(false);
+        self.update_tooltip();
     }
 
     fn views(&self) -> Vec<MonitorView> {
@@ -322,7 +417,7 @@ impl App {
     fn toggle_pause(&mut self) {
         self.cfg.paused = !self.cfg.paused;
         self.save();
-        self.send_pauses();
+        self.send_pauses(false);
         self.update_tooltip();
     }
 
@@ -417,6 +512,7 @@ impl App {
             desktop::repaint_wallpaper();
         }
         self.apply();
+        self.on_visibility();
     }
 
     fn handle(&mut self, cmd: MenuCmd) -> Option<PendingDialog> {
@@ -460,6 +556,8 @@ impl App {
             return;
         }
         self.shut_down = true;
+        self.visibility = None;
+        self.os = None;
         for (_, h) in self.threads.drain() {
             h.quit_and_join(QUIT_TIMEOUT);
         }
@@ -541,6 +639,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 with_app(|a| a.on_topology_changed());
             }
             LRESULT(1)
+        }
+        WM_VISIBILITY => {
+            with_app(|a| a.on_visibility());
+            LRESULT(0)
+        }
+        WM_WTSSESSION_CHANGE_ => {
+            if let Some(e) = parse_session_change(wp.0) {
+                with_app(|a| a.on_os_event(e));
+            }
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            let e = if wp.0 as u32 == PBT_POWERSETTINGCHANGE { unsafe { power_setting_from_lparam(lp.0) } } else { parse_power_broadcast(wp.0 as u32) };
+            if let Some(e) = e {
+                with_app(|a| a.on_os_event(e));
+            }
+            LRESULT(1)
+        }
+        WM_TIMER if wp.0 == TIMER_TRIM => {
+            with_app(|a| a.on_trim_timer());
+            LRESULT(0)
         }
         WM_TIMER if wp.0 == TIMER_TOPOLOGY => {
             with_app(|a| a.rebuild_after_topology_change());

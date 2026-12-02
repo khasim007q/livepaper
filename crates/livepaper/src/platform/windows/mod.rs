@@ -8,6 +8,7 @@ pub mod playback;
 pub mod presenter;
 pub mod shell;
 pub mod tray;
+pub mod visibility;
 
 /// True if `LIVEPAPER_FORCE` asks for this fallback (`software`, `warp` or `shader`),
 /// so fallback paths can be verified on any machine.
