@@ -16,7 +16,7 @@ pub struct Segment {
     pub mean: f32,
 }
 
-/// Bins that cost clearly more than the rest of the video: above the 90th
+/// Bins that cost clearly more than the rest of the video: at or above the 90th
 /// percentile, at least 1.5× the median, and at least 1 % (so idle noise
 /// doesn't count). Adjacent bins merge into one segment. Highest peak first.
 pub fn find_spikes(bins: &[Bin]) -> Vec<Segment> {
@@ -31,7 +31,7 @@ pub fn find_spikes(bins: &[Bin]) -> Vec<Segment> {
         let p90 = percentile(&mut values.clone(), 0.9);
         let median = percentile(&mut values.clone(), 0.5);
         for (i, v) in values.iter().enumerate() {
-            if *v > p90 && *v >= 1.5 * median && *v >= 1.0 {
+            if *v >= p90 && *v >= 1.5 * median && *v >= 1.0 {
                 flagged[i].push((e, *v));
             }
         }
@@ -103,6 +103,16 @@ mod tests {
         assert_eq!(s[0].peak, 50.0);
         assert_eq!(s[0].start_us, 5_000_000);
         assert_eq!(s[1].peak, 30.0);
+    }
+
+    #[test]
+    fn short_clip_spike_found() {
+        // A 2 s GIF loop: 8 bins of 250 ms. One clearly costlier bin must still show.
+        let mut v = vec![10.0; 8];
+        v[3] = 40.0;
+        let s = find_spikes(&bins(&v));
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(s[0].start_us, 750_000);
     }
 
     #[test]
