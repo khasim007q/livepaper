@@ -10,23 +10,8 @@ use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Variant::VT_I8;
 use windows::core::{GUID, HSTRING, Interface, PCWSTR};
 
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DecodePath {
-    Hardware = 0,
-    Software = 1,
-    Warp = 2,
-}
+pub use crate::ui_model::DecodePath;
 
-impl DecodePath {
-    pub fn from_u8(v: u8) -> DecodePath {
-        match v {
-            1 => DecodePath::Software,
-            2 => DecodePath::Warp,
-            _ => DecodePath::Hardware,
-        }
-    }
-}
 
 pub enum FrameTexture {
     /// A hardware-decoded frame: one slice of the decoder's texture array.

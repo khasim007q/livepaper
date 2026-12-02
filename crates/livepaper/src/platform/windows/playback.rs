@@ -670,11 +670,14 @@ mod tests {
     fn loops_back_to_start() {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let rig = Rig::new(1, &clip(15)); // 0.5 s clip
-        pump_for(Duration::from_millis(1700));
+        // Warm up first: opening the decoder takes longer when other tests load the GPU.
+        pump_for(Duration::from_millis(300));
         let s = rig.stat("m0");
+        let start = presented(&s);
+        pump_for(Duration::from_millis(1400));
         assert!(s.loop_no.load(Ordering::Relaxed) >= 2, "loop_no {}", s.loop_no.load(Ordering::Relaxed));
-        let n = presented(&s);
-        assert!((44..=56).contains(&n), "presented {n} in 1.7 s across loops");
+        let n = presented(&s) - start;
+        assert!((38..=46).contains(&n), "presented {n} in 1.4 s across loops");
     }
 
     #[test]

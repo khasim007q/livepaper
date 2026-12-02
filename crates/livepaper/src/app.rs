@@ -1,0 +1,532 @@
+//! The tray app: owns the config, the desktop windows and the playback threads,
+//! and turns tray commands into changes.
+//!
+//! All of this runs on the UI thread. Modal loops (the tray menu, the file
+//! picker) run with no app state borrowed, so messages that arrive meanwhile
+//! are handled normally.
+
+use crate::platform::windows::decoder::DecodePath;
+use crate::platform::windows::events::*;
+use crate::platform::windows::monitors::{self, AdapterId, MonitorInfo};
+use crate::platform::windows::playback::{self, Assignment, PlaybackCmd, PlaybackEvent, PlaybackHandle, SendHwnd, StatsTable};
+use crate::platform::windows::tray::{self, Tray};
+use crate::platform::windows::{desktop, gif, shell};
+use crate::reconcile::plan_assignments;
+use crate::ui_model::{self, MenuCmd, MonitorStatus, MonitorView, PauseReasons};
+use livepaper_core::config::{Config, FitMode};
+use livepaper_core::paths;
+use livepaper_core::telemetry::RecordMode;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Tray notifications (NOTIFYICON_VERSION_4): left click / keyboard select.
+const NIN_SELECT: u32 = WM_USER;
+const NIN_KEYSELECT: u32 = WM_USER + 1;
+
+pub const FIRST_RUN_TEXT: &str =
+    "Livepaper is running in the tray. To keep its icon visible: Settings › Personalization › Taskbar › Other system tray icons › Livepaper.";
+pub const CONVERTING_TEXT: &str = "Converting GIF to video… this happens once per file.";
+
+pub fn cant_play_text(name: &str) -> String {
+    format!("Can't play this file: {name}. Try an MP4 (H.264) video.")
+}
+pub fn couldnt_convert_text(name: &str, error: &str) -> String {
+    format!("Couldn't convert {name}: {error}")
+}
+pub fn cpu_decode_text(monitor: u32, name: &str) -> String {
+    format!("Monitor {monitor} is decoding {name} on the CPU. Re-encode it to H.264 so your GPU can decode it.")
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
+}
+
+fn is_gif(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"))
+}
+
+struct GifDone {
+    monitor_ids: Vec<String>,
+    gif: PathBuf,
+    result: Result<PathBuf, String>,
+}
+
+pub struct App {
+    hwnd: HWND,
+    tray: Tray,
+    cfg: Config,
+    cfg_path: PathBuf,
+    host: Option<desktop::DesktopHost>,
+    monitors: Vec<MonitorInfo>,
+    /// Monitor id → (window, rect it was created for).
+    windows: HashMap<String, (HWND, livepaper_core::geometry::Rect)>,
+    threads: HashMap<AdapterId, PlaybackHandle>,
+    stats: StatsTable,
+    /// Per-monitor pause reasons other than the user pause.
+    reasons: HashMap<String, PauseReasons>,
+    events: Arc<Mutex<VecDeque<PlaybackEvent>>>,
+    gif_tx: Sender<GifDone>,
+    gif_rx: Receiver<GifDone>,
+    /// Files that failed this session; not retried until chosen again.
+    failed: HashSet<PathBuf>,
+    /// Files already reported (missing / CPU decoding) this session.
+    reported: HashSet<(PathBuf, &'static str)>,
+    recording: Option<RecordMode>,
+    taskbar_created: u32,
+    menu_closed_at: Option<Instant>,
+    shut_down: bool,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` with the app, if it exists and isn't already borrowed.
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+/// Starts the app on the current thread and runs its message loop until Quit.
+pub fn run() -> windows::core::Result<()> {
+    let hwnd = create_hidden_window(Some(wndproc))?;
+    let tray = Tray::new(hwnd)?;
+    let (gif_tx, gif_rx) = channel();
+    let cfg_path = paths::config_path();
+    let app = App {
+        hwnd,
+        tray,
+        cfg: Config::load(&cfg_path),
+        cfg_path,
+        host: None,
+        monitors: Vec::new(),
+        windows: HashMap::new(),
+        threads: HashMap::new(),
+        stats: StatsTable::default(),
+        reasons: HashMap::new(),
+        events: Arc::new(Mutex::new(VecDeque::new())),
+        gif_tx,
+        gif_rx,
+        failed: HashSet::new(),
+        reported: HashSet::new(),
+        recording: None,
+        taskbar_created: taskbar_created_msg(),
+        menu_closed_at: None,
+        shut_down: false,
+    };
+    APP.with(|a| *a.borrow_mut() = Some(app));
+    with_app(|a| a.start());
+    unsafe {
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    // Normally already done by Quit; covers WM_QUIT from elsewhere.
+    with_app(|a| a.shutdown());
+    APP.with(|a| a.borrow_mut().take());
+    Ok(())
+}
+
+impl App {
+    fn start(&mut self) {
+        // A previous crash may have left a stale frame behind the icons.
+        desktop::repaint_wallpaper();
+        if self.cfg.autostart {
+            let _ = shell::set_autostart(true); // keep the Run entry pointing at this exe
+        }
+        self.refresh_monitors();
+        self.apply();
+        if !self.cfg.first_run_done {
+            let _ = shell::ensure_start_menu_shortcut();
+            self.tray.notify("Livepaper", FIRST_RUN_TEXT);
+            self.cfg.first_run_done = true;
+            self.save();
+        }
+        self.update_tooltip();
+    }
+
+    fn save(&self) {
+        let _ = self.cfg.save(&self.cfg_path);
+    }
+
+    fn refresh_monitors(&mut self) {
+        self.monitors = monitors::enumerate().unwrap_or_default();
+    }
+
+    fn monitor_by_number(&self, n: u32) -> Option<&MonitorInfo> {
+        self.monitors.iter().find(|m| m.number == n)
+    }
+
+    /// Waits until a playback thread has processed every command sent so far.
+    fn sync(h: &PlaybackHandle) {
+        let (tx, rx) = channel();
+        h.send(PlaybackCmd::DecoderCount(tx));
+        let _ = rx.recv_timeout(QUIT_TIMEOUT);
+    }
+
+    /// Makes windows and playback threads match the monitors and the config.
+    fn apply(&mut self) {
+        // Report configured files that are gone.
+        for m in &self.monitors {
+            if let Some(f) = self.cfg.monitor(&m.id).and_then(|c| c.file.clone()) {
+                if !f.exists() && self.reported.insert((f.clone(), "missing")) {
+                    self.tray.notify("Livepaper", &cant_play_text(&file_name(&f)));
+                }
+            }
+        }
+        let mut plan = plan_assignments(&self.monitors, &self.cfg);
+        for list in plan.values_mut() {
+            list.retain(|(_, f, _)| f.exists() && !self.failed.contains(f));
+        }
+        plan.retain(|_, list| !list.is_empty());
+        let wanted: HashMap<String, livepaper_core::geometry::Rect> = plan.values().flatten().map(|(m, _, _)| (m.id.clone(), m.rect)).collect();
+
+        // 1. Stop threads whose GPU has nothing to play; tell the others what they keep.
+        let gone_adapters: Vec<AdapterId> = self.threads.keys().filter(|a| !plan.contains_key(a)).copied().collect();
+        for a in gone_adapters {
+            if let Some(h) = self.threads.remove(&a) {
+                h.quit_and_join(QUIT_TIMEOUT);
+            }
+        }
+        let stale: Vec<String> = self.windows.iter().filter(|(id, (_, r))| wanted.get(*id) != Some(r)).map(|(id, _)| id.clone()).collect();
+        if !stale.is_empty() {
+            // Detach stale windows from their threads before destroying them.
+            for (a, h) in &self.threads {
+                let keep: Vec<Assignment> = self.assignments_for(&plan[a]).into_iter().filter(|x| !stale.contains(&x.monitor_id)).collect();
+                h.send(PlaybackCmd::Assign(keep));
+                Self::sync(h);
+            }
+            for id in &stale {
+                if let Some((w, _)) = self.windows.remove(id) {
+                    desktop::destroy_monitor_window(w);
+                }
+            }
+            desktop::repaint_wallpaper();
+        }
+
+        // 2. Create windows for monitors that need one.
+        if !wanted.is_empty() && self.host.is_none() {
+            self.host = desktop::attach().ok();
+        }
+        if let Some(host) = self.host {
+            for (id, rect) in &wanted {
+                if !self.windows.contains_key(id) {
+                    if let Ok(w) = desktop::create_monitor_window(&host, *rect) {
+                        self.windows.insert(id.clone(), (w, *rect));
+                    }
+                }
+            }
+        }
+
+        // 3. Start threads and hand out assignments.
+        for (adapter, list) in &plan {
+            let assigns = self.assignments_for(list);
+            let h = self.threads.entry(*adapter).or_insert_with(|| {
+                let (events, hwnd) = (self.events.clone(), SendHwnd(self.hwnd));
+                playback::spawn(
+                    *adapter,
+                    self.stats.clone(),
+                    Box::new(move |e| {
+                        events.lock().unwrap_or_else(|e| e.into_inner()).push_back(e);
+                        let h = hwnd;
+                        unsafe {
+                            let _ = PostMessageW(Some(h.0), WM_PLAYBACK, WPARAM(0), LPARAM(0));
+                        }
+                    }),
+                )
+            });
+            h.send(PlaybackCmd::Assign(assigns));
+        }
+        self.send_pauses();
+        self.update_tooltip();
+    }
+
+    fn assignments_for(&self, list: &[(MonitorInfo, PathBuf, FitMode)]) -> Vec<Assignment> {
+        list.iter()
+            .filter_map(|(m, f, fit)| {
+                let (w, _) = self.windows.get(&m.id)?;
+                Some(Assignment { monitor_id: m.id.clone(), hwnd: SendHwnd(*w), size: m.size(), file: f.clone(), fit: *fit })
+            })
+            .collect()
+    }
+
+    fn reasons_for(&self, id: &str) -> PauseReasons {
+        let mut r = self.reasons.get(id).copied().unwrap_or_default();
+        r.set(PauseReasons::USER, self.cfg.paused);
+        r
+    }
+
+    fn send_pauses(&self) {
+        for m in &self.monitors {
+            if let Some(h) = self.threads.get(&m.adapter) {
+                h.send(PlaybackCmd::SetPause { monitor_id: m.id.clone(), reasons: self.reasons_for(&m.id) });
+            }
+        }
+    }
+
+    fn views(&self) -> Vec<MonitorView> {
+        let stats = self.stats.read().unwrap_or_else(|e| e.into_inner());
+        self.monitors
+            .iter()
+            .map(|m| {
+                let mc = self.cfg.monitor(&m.id);
+                let has_file = mc.and_then(|c| c.file.as_ref()).is_some_and(|f| !self.failed.contains(f) && f.exists());
+                let status = if !has_file {
+                    MonitorStatus::Empty
+                } else {
+                    let reasons = self.reasons_for(&m.id);
+                    match stats.get(&m.id) {
+                        _ if !reasons.is_empty() => MonitorStatus::Paused(reasons),
+                        Some(s) if s.paused.load(Ordering::Relaxed) => MonitorStatus::Paused(PauseReasons::OCCLUDED),
+                        Some(s) => MonitorStatus::Playing(DecodePath::from_u8(s.decode_path.load(Ordering::Relaxed))),
+                        None => MonitorStatus::Playing(DecodePath::Hardware),
+                    }
+                };
+                let (w, h) = m.size();
+                MonitorView { number: m.number, width: w, height: h, primary: m.primary, fit: mc.map(|c| c.fit).unwrap_or_default(), status }
+            })
+            .collect()
+    }
+
+    fn update_tooltip(&mut self) {
+        let t = ui_model::tooltip(&self.views(), self.cfg.paused);
+        self.tray.set_tooltip(&t);
+    }
+
+    fn menu(&self) -> Vec<ui_model::MenuItem> {
+        ui_model::build_menu(&self.views(), self.cfg.paused, self.recording, self.cfg.autostart)
+    }
+
+    fn toggle_pause(&mut self) {
+        self.cfg.paused = !self.cfg.paused;
+        self.save();
+        self.send_pauses();
+        self.update_tooltip();
+    }
+
+    /// Points the given monitors at `file` (converting GIFs first).
+    fn set_file(&mut self, ids: Vec<String>, file: PathBuf) {
+        self.failed.remove(&file);
+        if is_gif(&file) {
+            self.tray.notify("Livepaper", CONVERTING_TEXT);
+            let tx = self.gif_tx.clone();
+            let hwnd = SendHwnd(self.hwnd);
+            std::thread::spawn(move || {
+                let _mf = livepaper_core::media::MfRuntime::start();
+                let result = gif::convert_gif(&file, &paths::cache_dir()).map_err(|e| e.to_string());
+                let _ = tx.send(GifDone { monitor_ids: ids, gif: file, result });
+                let h = hwnd;
+                unsafe {
+                    let _ = PostMessageW(Some(h.0), WM_GIF_DONE, WPARAM(0), LPARAM(0));
+                }
+            });
+            return;
+        }
+        for id in ids {
+            self.cfg.monitor_entry(&id).file = Some(file.clone());
+        }
+        self.save();
+        self.apply();
+    }
+
+    fn on_gif_done(&mut self) {
+        while let Ok(d) = self.gif_rx.try_recv() {
+            match d.result {
+                Ok(mp4) => self.set_file(d.monitor_ids, mp4),
+                Err(e) => self.tray.notify("Livepaper", &couldnt_convert_text(&file_name(&d.gif), &e)),
+            }
+        }
+    }
+
+    fn on_playback_events(&mut self) {
+        let events: Vec<PlaybackEvent> = self.events.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
+        let mut reapply = false;
+        for e in events {
+            match e {
+                PlaybackEvent::Error { file, .. } => {
+                    if self.failed.insert(file.clone()) {
+                        self.tray.notify("Livepaper", &cant_play_text(&file_name(&file)));
+                        reapply = true;
+                    }
+                }
+                PlaybackEvent::DecodePath { monitor_id, file, path } => {
+                    if path != DecodePath::Hardware && self.reported.insert((file.clone(), "cpu")) {
+                        let n = self.monitors.iter().find(|m| m.id == monitor_id).map(|m| m.number).unwrap_or(0);
+                        self.tray.notify("Livepaper", &cpu_decode_text(n, &file_name(&file)));
+                    }
+                }
+            }
+        }
+        if reapply {
+            self.apply();
+        }
+        self.update_tooltip();
+    }
+
+    /// Explorer restarted: the desktop windows died with it. Rebuild everything.
+    fn on_taskbar_created(&mut self) {
+        self.tray.add();
+        for h in self.threads.values() {
+            h.send(PlaybackCmd::Assign(Vec::new()));
+            Self::sync(h);
+        }
+        for (_, (w, _)) in self.windows.drain() {
+            desktop::destroy_monitor_window(w);
+        }
+        self.host = None;
+        self.refresh_monitors();
+        self.apply();
+    }
+
+    fn handle(&mut self, cmd: MenuCmd) -> Option<PendingDialog> {
+        match cmd {
+            MenuCmd::ChooseFile(n) => return self.monitor_by_number(n).map(|m| PendingDialog { ids: vec![m.id.clone()], title: format!("Choose a video for Monitor {n}") }),
+            MenuCmd::SameFileAll => return Some(PendingDialog { ids: self.monitors.iter().map(|m| m.id.clone()).collect(), title: "Choose a video for all monitors".into() }),
+            MenuCmd::SetFit(n, fit) => {
+                if let Some(id) = self.monitor_by_number(n).map(|m| m.id.clone()) {
+                    self.cfg.monitor_entry(&id).fit = fit;
+                    self.save();
+                    self.apply();
+                }
+            }
+            MenuCmd::Clear(n) => {
+                if let Some(id) = self.monitor_by_number(n).map(|m| m.id.clone()) {
+                    self.cfg.monitor_entry(&id).file = None;
+                    self.save();
+                    self.apply();
+                }
+            }
+            MenuCmd::TogglePause => self.toggle_pause(),
+            MenuCmd::ToggleAutostart => {
+                let on = !self.cfg.autostart;
+                if shell::set_autostart(on).is_ok() {
+                    self.cfg.autostart = on;
+                    self.save();
+                }
+            }
+            MenuCmd::OpenTelemetryFolder => shell::open_folder(&paths::telemetry_dir()),
+            // Telemetry recording is wired up with the recorder.
+            MenuCmd::RecordAll | MenuCmd::RecordOnly(_) | MenuCmd::RecordStop => {}
+            MenuCmd::Quit => self.shutdown(),
+        }
+        None
+    }
+
+    /// Clean exit: stop playback, remove our windows, restore the normal
+    /// wallpaper, remove the tray icon, end the message loop.
+    pub fn shutdown(&mut self) {
+        if self.shut_down {
+            return;
+        }
+        self.shut_down = true;
+        for (_, h) in self.threads.drain() {
+            h.quit_and_join(QUIT_TIMEOUT);
+        }
+        for (_, (w, _)) in self.windows.drain() {
+            desktop::destroy_monitor_window(w);
+        }
+        desktop::repaint_wallpaper();
+        self.tray.remove();
+        unsafe { PostQuitMessage(0) };
+    }
+}
+
+/// A file picker to show once the app is no longer borrowed.
+struct PendingDialog {
+    ids: Vec<String>,
+    title: String,
+}
+
+/// Shows the tray menu (outside any borrow) and carries out the choice.
+fn show_menu_and_handle(hwnd: HWND) {
+    let Some(items) = with_app(|a| a.menu()) else { return };
+    let cmd = tray::show_menu(hwnd, &items);
+    with_app(|a| a.menu_closed_at = Some(Instant::now()));
+    let Some(cmd) = cmd else { return };
+    let Some(Some(dialog)) = with_app(|a| a.handle(cmd)) else { return };
+    if let Some(file) = tray::choose_file(hwnd, &dialog.title) {
+        with_app(|a| a.set_file(dialog.ids, file));
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_TRAY => {
+            // NOTIFYICON_VERSION_4: the event is in the low word of lParam.
+            match (lp.0 & 0xFFFF) as u32 {
+                NIN_SELECT => {
+                    with_app(|a| a.toggle_pause());
+                }
+                // Keyboard Enter/Space on the icon, or a right-click / menu key: show the menu.
+                NIN_KEYSELECT | WM_CONTEXTMENU => {
+                    // Enter can arrive twice; ignore a repeat right after the menu closed.
+                    let recent = with_app(|a| a.menu_closed_at.is_some_and(|t| t.elapsed() < Duration::from_millis(300))).unwrap_or(false);
+                    if !recent {
+                        show_menu_and_handle(hwnd);
+                    }
+                }
+                WM_MOUSEMOVE => {
+                    with_app(|a| a.update_tooltip());
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_SHOW_MENU => {
+            show_menu_and_handle(hwnd);
+            LRESULT(0)
+        }
+        WM_PLAYBACK => {
+            with_app(|a| a.on_playback_events());
+            LRESULT(0)
+        }
+        WM_GIF_DONE => {
+            with_app(|a| a.on_gif_done());
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            let area = if lp.0 != 0 { unsafe { windows::core::PCWSTR(lp.0 as *const u16).to_string().unwrap_or_default() } } else { String::new() };
+            if area == "ImmersiveColorSet" {
+                with_app(|a| a.tray.set_theme_icon(tray::taskbar_is_light()));
+            }
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION => {
+            if wp.0 != 0 {
+                with_app(|a| a.shutdown());
+            }
+            LRESULT(0)
+        }
+        _ => {
+            let tc = with_app(|a| a.taskbar_created).unwrap_or(0);
+            if tc != 0 && msg == tc {
+                with_app(|a| a.on_taskbar_created());
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_copy() {
+        assert_eq!(cant_play_text("a.mkv"), "Can't play this file: a.mkv. Try an MP4 (H.264) video.");
+        assert_eq!(couldnt_convert_text("b.gif", "no frames"), "Couldn't convert b.gif: no frames");
+        assert_eq!(cpu_decode_text(2, "c.mp4"), "Monitor 2 is decoding c.mp4 on the CPU. Re-encode it to H.264 so your GPU can decode it.");
+    }
+}
