@@ -11,9 +11,10 @@ the steps are written so you can do them in a few minutes each.
 
 ## 1. Build and tests
 
-**Measured.** `cargo test --workspace`: 145 passed, 0 failed (livepaper 76, livepaper-analyze
-32, livepaper-core 37), after the new icon. `cargo build --workspace --release`: clean.
-`livepaper.exe` is 739 KB and `livepaper-analyze.exe` is 409 KB.
+**Measured.** `cargo test --workspace`: 151 passed, 0 failed (livepaper 82, livepaper-analyze
+32, livepaper-core 37), after the CPU-decode memory fix. `cargo build --workspace --release`: clean.
+`livepaper.exe` is 1,054 KB (739 KB before the embedded icons; the 256 px image alone is 256 KB)
+and `livepaper-analyze.exe` is 409 KB.
 
 ## 2. §6 targets (1080p30 H.264 clip, hardware decode)
 
@@ -85,18 +86,29 @@ none of them raised GPU use above the spike threshold.
 | `warp`: CPU decode and CPU rendering (no usable GPU) | 29.9 | 6 | 6.9 % | 0 % | **302 MB** | CPU decode + WARP in 149/149 samples |
 
 \* Without the recorder. The other rows include it, which adds about 8 MB. All rows were
-measured before the memory fix in section 2. After it, the hardware path settles at 15–17 MB;
-the CPU path was not re-measured.
+measured before the memory fix in section 2. After it, the hardware path settles at 15–17 MB.
+For the CPU paths after their own fix, see below.
 
 All three fallbacks play smoothly and report themselves. The CPU-decoding tooltip line and the
 one-time notification follow the recorded flags; those are covered by unit tests and are
 your check 1 on screen.
 
-**Finding:** CPU decode uses about 300 MB of working set (370 MB private). This is the
-Windows software H.264 decoder: it keeps a frame buffer per worker thread, and this CPU has
-many threads. §6 sets no memory target for the CPU path, but it is worth fixing. The likely
-fix is to cap the decoder's worker threads (`CODECAPI_AVDecNumWorkerThreads`) when Livepaper
-falls back to CPU decoding.
+**Finding, now fixed:** CPU decode used about 237 MB of working set (370 MB private).
+
+**Measured after the fix**, with a playback probe (no recorder), 40 s runs, the same 1080p30 clip:
+
+| Path | Working set | CPU (machine) |
+|---|---|---|
+| `software` | 237 MB → **55–61 MB** | 2.9–3.2 % → 0.9–2.0 % |
+| `warp` | 263–265 MB → **79–80 MB** | 7.3 % → 9–10 % (the trade is explained in the report) |
+
+The memory went to three places, and each was dealt with:
+- Windows' software H.264 decoder ran one worker thread per CPU thread (20 here), each with
+  its own frame buffers. The threads are now capped by the video's size and frame rate.
+- An RGB32 conversion stage. The CPU decoder now outputs NV12.
+- A scratch copy of every frame. Frames are now uploaded straight from the decoder's buffer.
+
+Details and the remaining options are in `optimization-report-2026-12.md`.
 
 ## 4. Desktop safety matrix
 
