@@ -187,6 +187,13 @@ fn top_reason(r: PauseReasons) -> Option<Option<&'static str>> {
 const TOOLTIP_MAX: usize = 127;
 
 /// Tray tooltip: status in words, plus a line for each monitor decoding on the CPU.
+/// Should the tray icon show the pause mark? Only when there is a wallpaper and
+/// none of it is playing (paused from the menu, or every monitor paused).
+pub fn icon_paused(monitors: &[MonitorView], paused: bool) -> bool {
+    let mut with_file = monitors.iter().filter(|m| m.status != MonitorStatus::Empty).peekable();
+    with_file.peek().is_some() && (paused || !with_file.any(|m| matches!(m.status, MonitorStatus::Playing(_))))
+}
+
 pub fn tooltip(monitors: &[MonitorView], paused: bool) -> String {
     let with_file: Vec<&MonitorView> = monitors.iter().filter(|m| m.status != MonitorStatus::Empty).collect();
     let mut s = if with_file.is_empty() {
@@ -307,6 +314,16 @@ mod tests {
         assert_eq!(tooltip(&[view(1, 1, 1, true, MonitorStatus::Empty)], false), "Livepaper — no wallpaper set");
         assert_eq!(tooltip(&[playing(1)], true), "Livepaper — paused");
         assert_eq!(tooltip(&[playing(1)], false), "Livepaper — playing on 1 monitor");
+    }
+
+    #[test]
+    fn icon_shows_pause_only_when_nothing_plays() {
+        let covered = view(2, 1, 1, false, MonitorStatus::Paused(PauseReasons::COVERED));
+        assert!(!icon_paused(&[playing(1)], false));
+        assert!(icon_paused(&[playing(1)], true), "paused from the menu");
+        assert!(!icon_paused(&[playing(1), covered.clone()], false), "still playing on one");
+        assert!(icon_paused(&[covered], false), "every wallpaper paused");
+        assert!(!icon_paused(&[view(1, 1, 1, true, MonitorStatus::Empty)], false), "nothing set: the plain icon");
     }
 
     #[test]

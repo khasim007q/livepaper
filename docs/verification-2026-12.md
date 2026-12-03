@@ -11,8 +11,8 @@ the steps are written so you can do them in a few minutes each.
 
 ## 1. Build and tests
 
-**Measured.** `cargo test --workspace`: 136 passed, 0 failed (livepaper 76, livepaper-analyze
-32, livepaper-core 28), after the loop-freeze fixes. `cargo build --workspace --release`: clean.
+**Measured.** `cargo test --workspace`: 145 passed, 0 failed (livepaper 76, livepaper-analyze
+32, livepaper-core 37), after the new icon. `cargo build --workspace --release`: clean.
 `livepaper.exe` is 739 KB and `livepaper-analyze.exe` is 409 KB.
 
 ## 2. §6 targets (1080p30 H.264 clip, hardware decode)
@@ -142,7 +142,9 @@ what you saw.
    (expected about 10–20 MB for a 1080p video).
 3. **Choose a GIF.** **A "Converting GIF to video…" notification appears, then it plays.**
 4. **Left-click the icon.** **Playback pauses; left-click again resumes.** The tooltip says
-   "Livepaper — paused" / "playing on 1 monitor".
+   "Livepaper — paused" / "playing on 1 monitor", and **the play mark on the icon morphs
+   into a pause mark (and back) in about a quarter of a second.** Maximizing a window over
+   the wallpaper does the same.
 5. **Second launch.** Start `livepaper.exe` again while it runs. **The tray menu opens at the
    cursor; no second icon appears.**
 6. **Covered = paused.** With a video playing, maximize a window on that monitor.
