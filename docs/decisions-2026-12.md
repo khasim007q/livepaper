@@ -69,6 +69,15 @@ The Task 15 spike-rule ruling was later reversed by the final-review fix (spikes
   - Every monitor paused (covered, locked, fullscreen app) counts as paused, so the icon also changes when a window covers the wallpaper.
   - The exe icon is rendered by the same code at build time and linked in as a .res file (MSVC only).
   - Cost if wrong: a user who wants a constantly moving icon gets a still one.
+- **Later (CPU decode memory):** CPU decoding fell from 237 MB to 55–61 MB of working set at 1080p (details in `optimization-report-2026-12.md`).
+  1. The decoder's worker threads are capped at one per 1080p60 of pixels per second (1–4), from the video's native size and frame rate. The setting takes `VT_I4`, although the documentation says `VT_UI4`.
+  2. The CPU decoder outputs NV12, uploaded straight from its buffer, instead of RGB32 through Media Foundation's converter.
+  3. `FrameTexture` now says where a frame came from (`Decoder` or `Uploaded`); both are NV12. The hardware probe still rejects frames that weren't GPU-decoded. The BGRA shader is gone.
+
+  - Cost if wrong, colour: the CPU path now assumes BT.709, like the hardware path. An SD file with BT.601 colours is slightly off (report option 5).
+  - Cost if wrong, WARP: CPU rises from about 7.3 % to 9–10 % of the machine in exchange for 185 MB less memory (report option 8 reverses it).
+  - Cost if wrong, slow CPUs: a very slow CPU decoding 1080p60 on one thread could drop frames.
+  - Test files always declare 30 fps, so the native-size thread test uses 4K30 (expects 2 threads; the scaled 720p output alone would give 1).
 - **Final:** the reviewer's "Declined to judge" items all stand — each is either a spec decision (one-window covering rule, acrylic windows, left-click pause, battery saver on AC) or already recorded as a measured result (91 MB working set, 300 MB CPU decode, untested desktop cases left to the user's checks) — cost if wrong: those behaviours ship as described.
 
 ## Deferred minor findings (final review)

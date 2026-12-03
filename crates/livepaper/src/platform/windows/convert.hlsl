@@ -25,7 +25,6 @@ V vs_main(uint id : SV_VertexID)
 SamplerState lin : register(s0);
 Texture2D<float> luma : register(t0);
 Texture2D<float2> chroma : register(t1);
-Texture2D<float4> rgba : register(t0);
 
 // NV12, BT.709 limited range -> RGB.
 float4 ps_nv12(V i) : SV_Target
@@ -36,9 +35,4 @@ float4 ps_nv12(V i) : SV_Target
                         y - 0.213249 * c.x - 0.532909 * c.y,
                         y + 2.112402 * c.x);
     return float4(saturate(rgb), 1);
-}
-
-float4 ps_bgra(V i) : SV_Target
-{
-    return float4(rgba.Sample(lin, i.uv).rgb, 1);
 }

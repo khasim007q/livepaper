@@ -4,7 +4,7 @@
 //! one pass. Fallback (no video processor, WARP, or `LIVEPAPER_FORCE=shader`): a
 //! small pixel shader does the same.
 
-use super::decoder::{DecodedFrame, FrameTexture};
+use super::decoder::DecodedFrame;
 use super::forced;
 use super::gpu::Gpu;
 use livepaper_core::config::FitMode;
@@ -42,7 +42,6 @@ struct VideoPath {
 struct ShaderPath {
     vs: ID3D11VertexShader,
     ps_nv12: ID3D11PixelShader,
-    ps_bgra: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
     crop: ID3D11Buffer,
     /// Copy target for decoder surfaces that can't be bound as shader inputs.
@@ -92,10 +91,9 @@ fn tex_desc(t: &ID3D11Texture2D) -> D3D11_TEXTURE2D_DESC {
 impl ShaderPath {
     fn new(device: &ID3D11Device) -> windows::core::Result<ShaderPath> {
         unsafe {
-            let (mut vs, mut p1, mut p2) = (None, None, None);
+            let (mut vs, mut p1) = (None, None);
             device.CreateVertexShader(blob(&compile(s!("vs_main"), s!("vs_4_0"))?), None, Some(&mut vs))?;
             device.CreatePixelShader(blob(&compile(s!("ps_nv12"), s!("ps_4_0"))?), None, Some(&mut p1))?;
-            device.CreatePixelShader(blob(&compile(s!("ps_bgra"), s!("ps_4_0"))?), None, Some(&mut p2))?;
             let sd = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
                 AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -118,7 +116,6 @@ impl ShaderPath {
             Ok(ShaderPath {
                 vs: vs.expect("vs"),
                 ps_nv12: p1.expect("ps"),
-                ps_bgra: p2.expect("ps"),
                 sampler: sampler.expect("sampler"),
                 crop: crop.expect("cbuffer"),
                 nv12_copy: None,
@@ -246,10 +243,7 @@ impl Presenter {
 
     fn draw_video(&mut self, frame: &DecodedFrame, bb: &ID3D11Texture2D, src: Rect, dst: Rect) -> windows::core::Result<()> {
         let v = self.video.as_mut().expect("video path");
-        let (tex, index) = match &frame.tex {
-            FrameTexture::Nv12 { tex, index } => (tex, *index),
-            FrameTexture::Bgra(t) => (t, 0),
-        };
+        let (tex, index) = frame.tex.nv12();
         let td = tex_desc(tex);
         let in_size = (td.Width, td.Height);
         if v.proc_for.as_ref().is_none_or(|(i, o, ..)| *i != in_size || *o != self.size) {
@@ -296,9 +290,8 @@ impl Presenter {
         }
         let input = v.inputs[&key].clone();
         let output = v.output.as_ref().unwrap().1.clone();
-        let is_yuv = matches!(frame.tex, FrameTexture::Nv12 { .. });
         // Bitfield: Usage:1 RGB_Range:1 YCbCr_Matrix:1 xvYCC:1 Nominal_Range:2.
-        let in_cs = if is_yuv { 0b01_0100 } else { 0 }; // BT.709, 16-235 / full-range RGB
+        let in_cs = 0b01_0100; // BT.709, 16-235
         unsafe {
             let vc = &v.vctx;
             vc.VideoProcessorSetStreamFrameFormat(vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
@@ -337,45 +330,35 @@ impl Presenter {
             unsafe { device.CreateShaderResourceView(res, Some(&d), Some(&mut v))? };
             Ok(v.expect("srv"))
         };
-        let (views, ps, tex_size): (Vec<Option<ID3D11ShaderResourceView>>, ID3D11PixelShader, (u32, u32)) = match &frame.tex {
-            FrameTexture::Nv12 { tex, index } => {
-                let td = tex_desc(tex);
-                let (src_tex, slice) = if td.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0 {
-                    (tex.clone(), *index)
-                } else {
-                    // Decoder surfaces are often decode-only: copy into a shader-readable NV12 texture.
-                    let size = (td.Width, td.Height);
-                    if sp.nv12_copy.as_ref().is_none_or(|(s, _)| *s != size) {
-                        let d = D3D11_TEXTURE2D_DESC {
-                            Width: size.0,
-                            Height: size.1,
-                            MipLevels: 1,
-                            ArraySize: 1,
-                            Format: DXGI_FORMAT_NV12,
-                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                            Usage: D3D11_USAGE_DEFAULT,
-                            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                            ..Default::default()
-                        };
-                        let mut t = None;
-                        unsafe { device.CreateTexture2D(&d, None, Some(&mut t))? };
-                        sp.nv12_copy = Some((size, t.expect("nv12 copy")));
-                    }
-                    let copy = sp.nv12_copy.as_ref().unwrap().1.clone();
-                    unsafe { ctx.CopySubresourceRegion(&copy, 0, 0, 0, 0, tex, *index, None) };
-                    (copy, 0)
+        let (tex, index) = frame.tex.nv12();
+        let td = tex_desc(tex);
+        let (src_tex, slice) = if td.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0 {
+            (tex.clone(), index)
+        } else {
+            // Decoder surfaces are often decode-only: copy into a shader-readable NV12 texture.
+            let size = (td.Width, td.Height);
+            if sp.nv12_copy.as_ref().is_none_or(|(s, _)| *s != size) {
+                let d = D3D11_TEXTURE2D_DESC {
+                    Width: size.0,
+                    Height: size.1,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    ..Default::default()
                 };
-                (
-                    vec![Some(srv(&src_tex, DXGI_FORMAT_R8_UNORM, slice)?), Some(srv(&src_tex, DXGI_FORMAT_R8G8_UNORM, slice)?)],
-                    sp.ps_nv12.clone(),
-                    (td.Width, td.Height),
-                )
+                let mut t = None;
+                unsafe { device.CreateTexture2D(&d, None, Some(&mut t))? };
+                sp.nv12_copy = Some((size, t.expect("nv12 copy")));
             }
-            FrameTexture::Bgra(t) => {
-                let td = tex_desc(t);
-                (vec![Some(srv(t, DXGI_FORMAT_B8G8R8A8_UNORM, 0)?)], sp.ps_bgra.clone(), (td.Width, td.Height))
-            }
+            let copy = sp.nv12_copy.as_ref().unwrap().1.clone();
+            unsafe { ctx.CopySubresourceRegion(&copy, 0, 0, 0, 0, tex, index, None) };
+            (copy, 0)
         };
+        let views = vec![Some(srv(&src_tex, DXGI_FORMAT_R8_UNORM, slice)?), Some(srv(&src_tex, DXGI_FORMAT_R8G8_UNORM, slice)?)];
+        let tex_size = (td.Width, td.Height);
         let crop: [f32; 4] = [
             src.left as f32 / tex_size.0 as f32,
             src.top as f32 / tex_size.1 as f32,
@@ -388,7 +371,7 @@ impl Presenter {
             ctx.IASetInputLayout(None);
             ctx.VSSetShader(&sp.vs, None);
             ctx.VSSetConstantBuffers(0, Some(&[Some(sp.crop.clone())]));
-            ctx.PSSetShader(&ps, None);
+            ctx.PSSetShader(&sp.ps_nv12, None);
             ctx.PSSetShaderResources(0, Some(&views));
             ctx.PSSetSamplers(0, Some(&[Some(sp.sampler.clone())]));
             ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
@@ -525,6 +508,16 @@ mod tests {
         let _mf = MfRuntime::start().unwrap();
         let gpu = primary_gpu();
         let p = draw_first_frame(&gpu, true, false, FitMode::Fit);
+        assert!(is_red(p.read_pixel(100, 100).unwrap()), "{:?}", p.read_pixel(100, 100));
+        assert!(is_black(p.read_pixel(100, 5).unwrap()));
+    }
+
+    #[test]
+    fn software_frame_draws_with_shader() {
+        let _mf = MfRuntime::start().unwrap();
+        let gpu = primary_gpu();
+        let p = draw_first_frame(&gpu, true, true, FitMode::Fit);
+        assert!(p.uses_shader());
         assert!(is_red(p.read_pixel(100, 100).unwrap()), "{:?}", p.read_pixel(100, 100));
         assert!(is_black(p.read_pixel(100, 5).unwrap()));
     }

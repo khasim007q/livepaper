@@ -7,17 +7,28 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Variant::VT_I8;
+use windows::Win32::System::Variant::{VARIANT, VT_I4, VT_I8};
 use windows::core::{GUID, HSTRING, Interface, PCWSTR};
 
 pub use crate::ui_model::DecodePath;
 
 
+/// An NV12 frame on the GPU.
 pub enum FrameTexture {
-    /// A hardware-decoded frame: one slice of the decoder's texture array.
-    Nv12 { tex: ID3D11Texture2D, index: u32 },
-    /// A CPU-decoded frame uploaded to the GPU.
-    Bgra(ID3D11Texture2D),
+    /// Hardware-decoded: one slice of the decoder's own texture array.
+    Decoder { tex: ID3D11Texture2D, index: u32 },
+    /// CPU-decoded and uploaded to one of our textures (shader-readable).
+    Uploaded(ID3D11Texture2D),
+}
+
+impl FrameTexture {
+    /// The texture and the array slice that holds the picture.
+    pub fn nv12(&self) -> (&ID3D11Texture2D, u32) {
+        match self {
+            FrameTexture::Decoder { tex, index } => (tex, *index),
+            FrameTexture::Uploaded(tex) => (tex, 0),
+        }
+    }
 }
 
 pub struct DecodedFrame {
@@ -67,7 +78,8 @@ pub struct Decoder {
     ring: Vec<ID3D11Texture2D>,
     ring_next: usize,
     pending: Option<DecodedFrame>,
-    scratch: Vec<u8>,
+    /// Full size of the decoder's output surface, padding included.
+    surface: (u32, u32),
 }
 
 fn split(v: u64) -> (u32, u32) {
@@ -137,6 +149,42 @@ fn capped(native: (u32, u32), max: (u32, u32)) -> (u32, u32) {
     (even(w as f64 * s), even(h as f64 * s))
 }
 
+/// Worker threads for Windows' software decoder: one per 1080p60 of pixels per second,
+/// 1 to 4. Its default is one per CPU thread, and every thread keeps its own set of
+/// frame buffers (about 6 MB each at 1080p), while one thread decodes 1080p30 in about
+/// a sixth of a core here.
+fn cpu_decoder_threads(size: (u32, u32), fps: f64) -> u32 {
+    let fps = if fps > 0.0 { fps } else { 30.0 };
+    let per_thread = 1920.0 * 1080.0 * 60.0;
+    let rate = size.0 as f64 * size.1 as f64 * fps;
+    ((rate / per_thread).ceil() as u32).clamp(1, 4)
+}
+
+/// The codec settings of the decoder the reader built for the video stream, if it has them.
+fn decoder_codec_api(reader: &IMFSourceReader) -> Option<ICodecAPI> {
+    let ex: IMFSourceReaderEx = reader.cast().ok()?;
+    for i in 0.. {
+        let (mut category, mut t) = (GUID::zeroed(), None);
+        unsafe { ex.GetTransformForStream(VIDEO, i, Some(&mut category), &mut t) }.ok()?;
+        if category == MFT_CATEGORY_VIDEO_DECODER {
+            return t?.cast().ok();
+        }
+    }
+    None
+}
+
+/// Best effort: a decoder that doesn't take the setting keeps its default.
+fn limit_worker_threads(reader: &IMFSourceReader, threads: u32) {
+    let Some(api) = decoder_codec_api(reader) else { return };
+    let mut v = VARIANT::default();
+    unsafe {
+        // The documentation says VT_UI4, but Windows' H.264 decoder only accepts VT_I4.
+        (*v.Anonymous.Anonymous).vt = VT_I4;
+        (*v.Anonymous.Anonymous).Anonymous.lVal = threads as i32;
+        let _ = api.SetValue(&CODECAPI_AVDecNumWorkerThreads, &v);
+    }
+}
+
 impl Decoder {
     /// Opens `path` for playback on `gpu`. Tries hardware decoding first unless
     /// `force_software` (or `LIVEPAPER_FORCE=software`); CPU-decoded output is capped to `max_out`.
@@ -158,6 +206,7 @@ impl Decoder {
     fn base(reader: IMFSourceReader, path: DecodePath, size: (u32, u32), gpu: &Gpu) -> windows::core::Result<Decoder> {
         let pv = unsafe { reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION) };
         let duration_us = pv.map(|p| unsafe { p.Anonymous.Anonymous.Anonymous.uhVal } as i64 / 10).unwrap_or(0);
+        let surface = split(unsafe { reader.GetCurrentMediaType(VIDEO)?.GetUINT64(&MF_MT_FRAME_SIZE)? });
         Ok(Decoder {
             reader,
             path,
@@ -168,7 +217,7 @@ impl Decoder {
             ring: Vec::new(),
             ring_next: 0,
             pending: None,
-            scratch: Vec::new(),
+            surface,
         })
     }
 
@@ -178,7 +227,7 @@ impl Decoder {
         let mut d = Self::base(reader, DecodePath::Hardware, size, gpu)?;
         // Probe: the first frame must arrive as a GPU texture, or this isn't really hardware decoding.
         match d.read_frame()? {
-            Some(f) if matches!(f.tex, FrameTexture::Nv12 { .. }) => d.pending = Some(f),
+            Some(f) if matches!(f.tex, FrameTexture::Decoder { .. }) => d.pending = Some(f),
             _ => return Err(windows::core::Error::from_hresult(MF_E_UNSUPPORTED_D3D_TYPE)),
         }
         Ok(d)
@@ -187,13 +236,34 @@ impl Decoder {
     fn open_software(path: &Path, gpu: &Gpu, max_out: (u32, u32)) -> Result<Decoder, DecodeError> {
         let unsupported = |e: windows::core::Error| DecodeError::Unsupported(e.message());
         let reader = open_reader(path, None).map_err(unsupported)?;
-        let native = unsafe { reader.GetNativeMediaType(VIDEO, 0) }
-            .and_then(|t| unsafe { t.GetUINT64(&MF_MT_FRAME_SIZE) })
+        let native_type = unsafe { reader.GetNativeMediaType(VIDEO, 0) }.map_err(unsupported)?;
+        let native = unsafe { native_type.GetUINT64(&MF_MT_FRAME_SIZE) }.map(split).map_err(unsupported)?;
+        let fps = unsafe { native_type.GetUINT64(&MF_MT_FRAME_RATE) }
             .map(split)
-            .map_err(unsupported)?;
-        let size = set_output(&reader, &MFVideoFormat_RGB32, Some(capped(native, max_out))).map_err(unsupported)?;
+            .map(|(n, d)| if d > 0 { n as f64 / d as f64 } else { 0.0 })
+            .unwrap_or(0.0);
+        // NV12 straight from the decoder: no RGB conversion stage, and the frame is uploaded
+        // from the decoder's own buffer. MF adds a scaler only when the video is larger than max_out.
+        let size = set_output(&reader, &MFVideoFormat_NV12, Some(capped(native, max_out))).map_err(unsupported)?;
+        limit_worker_threads(&reader, cpu_decoder_threads(native, fps));
         let path_kind = if gpu.kind == GpuKind::Warp { DecodePath::Warp } else { DecodePath::Software };
         Ok(Self::base(reader, path_kind, size, gpu)?)
+    }
+
+    #[cfg(test)]
+    fn decoder_worker_threads(&self) -> Option<i32> {
+        let v = unsafe { decoder_codec_api(&self.reader)?.GetValue(&CODECAPI_AVDecNumWorkerThreads) }.ok()?;
+        Some(unsafe { v.Anonymous.Anonymous.Anonymous.lVal })
+    }
+
+    #[cfg(test)]
+    fn has_video_processor(&self) -> bool {
+        let ex: IMFSourceReaderEx = self.reader.cast().unwrap();
+        (0..).map_while(|i| {
+            let (mut category, mut t) = (GUID::zeroed(), None);
+            unsafe { ex.GetTransformForStream(VIDEO, i, Some(&mut category), &mut t) }.ok().map(|_| category)
+        })
+        .any(|c| c == MFT_CATEGORY_VIDEO_PROCESSOR)
     }
 
     pub fn path(&self) -> DecodePath {
@@ -240,6 +310,7 @@ impl Decoder {
             if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
                 let cur = unsafe { self.reader.GetCurrentMediaType(VIDEO)? };
                 self.size = visible_size(&cur)?;
+                self.surface = split(unsafe { cur.GetUINT64(&MF_MT_FRAME_SIZE)? });
                 self.ring.clear();
             }
             let Some(sample) = sample else { continue }; // stream tick or gap
@@ -249,28 +320,31 @@ impl Decoder {
                 let mut raw = std::ptr::null_mut();
                 unsafe { dx.GetResource(&ID3D11Texture2D::IID, &mut raw)? };
                 let tex = unsafe { ID3D11Texture2D::from_raw(raw) };
-                FrameTexture::Nv12 { tex, index: unsafe { dx.GetSubresourceIndex()? } }
+                FrameTexture::Decoder { tex, index: unsafe { dx.GetSubresourceIndex()? } }
             } else {
-                FrameTexture::Bgra(self.upload(&buffer)?)
+                FrameTexture::Uploaded(self.upload(&buffer)?)
             };
-            let keep = matches!(tex, FrameTexture::Nv12 { .. }).then_some(sample);
+            // A hardware frame is a slice of the decoder's texture pool: hold it until it is shown.
+            let keep = matches!(tex, FrameTexture::Decoder { .. }).then_some(sample);
             return Ok(Some(DecodedFrame { pts_us: ts / 10, duration_us, tex, _sample: keep }));
         }
     }
 
-    /// Copies a CPU-decoded RGB32 frame into the next texture of the upload ring.
+    /// Copies a CPU-decoded NV12 frame from the decoder's buffer into the next texture of
+    /// the upload ring. The texture has the decoder's full (padded) surface size; `size`
+    /// says how much of it is picture, as on the hardware path.
     fn upload(&mut self, buffer: &IMFMediaBuffer) -> windows::core::Result<ID3D11Texture2D> {
-        let (w, h) = self.size;
+        let (w, h) = self.surface;
         if self.ring.is_empty() {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
                 Height: h,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Format: DXGI_FORMAT_NV12,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32 | D3D11_BIND_RENDER_TARGET.0 as u32,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
                 ..Default::default()
             };
             for _ in 0..UPLOAD_RING {
@@ -279,32 +353,32 @@ impl Decoder {
                 self.ring.push(t.expect("texture"));
             }
         }
-        let row = w as usize * 4;
-        self.scratch.resize(row * h as usize, 0);
+        let tex = self.ring[self.ring_next].clone();
+        self.ring_next = (self.ring_next + 1) % UPLOAD_RING;
+        // NV12 is the luma rows followed by half as many interleaved chroma rows, at one pitch;
+        // D3D11 reads the chroma plane right after the luma plane, so the buffer goes in as is.
+        let needed = |pitch: usize| pitch * h as usize * 3 / 2;
+        let too_small = || windows::core::Error::from_hresult(MF_E_BUFFERTOOSMALL);
         unsafe {
-            if let Ok(b2) = buffer.cast::<IMF2DBuffer>() {
-                // Lock2D gives the first visible row and a pitch that is negative for bottom-up images.
-                let (mut p, mut pitch) = (std::ptr::null_mut(), 0i32);
-                b2.Lock2D(&mut p, &mut pitch)?;
-                for y in 0..h as usize {
-                    let src = p.offset(y as isize * pitch as isize);
-                    std::ptr::copy_nonoverlapping(src, self.scratch[y * row..].as_mut_ptr(), row);
+            if let Ok(b2) = buffer.cast::<IMF2DBuffer2>() {
+                let (mut scan0, mut pitch, mut start, mut len) = (std::ptr::null_mut(), 0i32, std::ptr::null_mut(), 0u32);
+                b2.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut scan0, &mut pitch, &mut start, &mut len)?;
+                let fits = pitch > 0 && scan0.offset_from(start) as usize + needed(pitch as usize) <= len as usize;
+                if fits {
+                    self.context.UpdateSubresource(&tex, 0, None, scan0 as _, pitch as u32, 0);
                 }
                 b2.Unlock2D()?;
+                fits.then_some(tex).ok_or_else(too_small)
             } else {
                 let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
                 buffer.Lock(&mut p, None, Some(&mut len))?;
-                let n = (len as usize).min(self.scratch.len());
-                std::ptr::copy_nonoverlapping(p, self.scratch.as_mut_ptr(), n);
+                let fits = needed(w as usize) <= len as usize;
+                if fits {
+                    self.context.UpdateSubresource(&tex, 0, None, p as _, w, 0);
+                }
                 buffer.Unlock()?;
+                fits.then_some(tex).ok_or_else(too_small)
             }
-            for px in self.scratch.chunks_exact_mut(4) {
-                px[3] = 255; // RGB32's fourth byte is undefined; make it opaque
-            }
-            let tex = self.ring[self.ring_next].clone();
-            self.ring_next = (self.ring_next + 1) % UPLOAD_RING;
-            self.context.UpdateSubresource(&tex, 0, None, self.scratch.as_ptr() as _, row as u32, 0);
-            Ok(tex)
         }
     }
 }
@@ -497,6 +571,64 @@ pub(crate) mod tests {
         let mut d = Decoder::open(&file, &gpu, (1920, 1080), true).unwrap();
         assert_eq!(d.path(), DecodePath::Software);
         assert_eq!(read_all(&mut d).len(), 60);
+    }
+
+    #[test]
+    fn cpu_decoder_threads_scale_with_pixels_per_second() {
+        assert_eq!(cpu_decoder_threads((1920, 1080), 30.0), 1);
+        assert_eq!(cpu_decoder_threads((1920, 1080), 60.0), 1);
+        assert_eq!(cpu_decoder_threads((2560, 1440), 60.0), 2);
+        assert_eq!(cpu_decoder_threads((3840, 2160), 30.0), 2);
+        assert_eq!(cpu_decoder_threads((3840, 2160), 60.0), 4);
+        assert_eq!(cpu_decoder_threads((7680, 4320), 60.0), 4, "capped");
+        assert_eq!(cpu_decoder_threads((320, 180), 0.0), 1, "unknown frame rate");
+    }
+
+    #[test]
+    fn software_decoder_runs_few_worker_threads() {
+        let _mf = MfRuntime::start().unwrap();
+        let file = fixture(5);
+        let gpu = primary_gpu();
+        let d = Decoder::open(&file, &gpu, (1920, 1080), true).unwrap();
+        // Windows' default is one thread per CPU thread, each with its own frame buffers.
+        assert_eq!(d.decoder_worker_threads(), Some(1));
+    }
+
+    #[test]
+    fn software_decoder_adds_a_scaler_only_for_oversized_video() {
+        let _mf = MfRuntime::start().unwrap();
+        let file = fixture(5);
+        let gpu = primary_gpu();
+        let fits = Decoder::open(&file, &gpu, (1920, 1080), true).unwrap();
+        assert!(!fits.has_video_processor(), "a video that fits needs no extra stage");
+        let big = Decoder::open(&file, &gpu, (160, 160), true).unwrap();
+        assert!(big.has_video_processor());
+    }
+
+    #[test]
+    fn worker_threads_follow_the_video_not_the_scaled_output() {
+        let _mf = MfRuntime::start().unwrap();
+        // Test files always declare 30 fps (Mp4Writer), so: 4K30 needs 2 threads, its 720p output 1.
+        let file = test_dir().join("uhd30.mp4");
+        make_test_video(&file, 3840, 2160, 3, 30).unwrap();
+        let gpu = primary_gpu();
+        let d = Decoder::open(&file, &gpu, (1280, 720), true).unwrap();
+        assert_eq!(d.size(), (1280, 720));
+        assert_eq!(d.decoder_worker_threads(), Some(2), "4K decodes at full size whatever the output");
+    }
+
+    #[test]
+    fn software_frames_arrive_as_nv12() {
+        let _mf = MfRuntime::start().unwrap();
+        let file = fixture(5);
+        let gpu = primary_gpu();
+        let mut d = Decoder::open(&file, &gpu, (1920, 1080), true).unwrap();
+        let f = d.next().unwrap().unwrap();
+        let FrameTexture::Uploaded(tex) = &f.tex else { panic!("software frame came from a GPU decoder") };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { tex.GetDesc(&mut desc) };
+        assert_eq!(desc.Format, DXGI_FORMAT_NV12);
+        assert_eq!(d.size(), (320, 180), "visible size, not the padded surface");
     }
 
     #[test]
