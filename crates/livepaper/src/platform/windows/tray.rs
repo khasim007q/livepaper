@@ -5,8 +5,10 @@
 
 use super::events::WM_TRAY;
 use crate::ui_model::{MenuCmd, MenuItem};
+use livepaper_core::icon::Morph;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, HGDIOBJ};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
@@ -50,41 +52,28 @@ pub fn taskbar_is_light() -> bool {
     r.is_ok() && v != 0
 }
 
-/// Coverage (0..=1) of the glyph at pixel (x, y) of a 32×32 icon: a screen
-/// outline with a play triangle inside.
-fn glyph(x: i32, y: i32) -> f32 {
-    let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-    // Screen outline: 3 px border, (2,5)..(30,25).
-    let inside_outer = (2.0..30.0).contains(&fx) && (5.0..25.0).contains(&fy);
-    let inside_inner = (5.0..27.0).contains(&fx) && (8.0..22.0).contains(&fy);
-    if inside_outer && !inside_inner {
-        return 1.0;
-    }
-    // Stand.
-    if (13.0..19.0).contains(&fx) && (25.0..28.0).contains(&fy) {
-        return 1.0;
-    }
-    if (9.0..23.0).contains(&fx) && (28.0..30.0).contains(&fy) {
-        return 1.0;
-    }
-    // Play triangle: (13,10) (13,20) (21,15), with a soft 1 px edge.
-    let d = [
-        fx - 13.0,                                   // left edge
-        ((15.0 - fy) * 8.0 - (fx - 21.0) * 5.0) / 9.43, // top edge
-        ((fy - 15.0) * 8.0 - (fx - 21.0) * 5.0) / 9.43, // bottom edge
-    ];
-    let m = d.iter().cloned().fold(f32::MAX, f32::min);
-    (m + 0.5).clamp(0.0, 1.0)
+/// Line colour: dark on a light taskbar, white on a dark one.
+fn ink(dark: bool) -> [u8; 3] {
+    if dark { [32, 32, 32] } else { [255, 255, 255] }
 }
 
-fn make_icon(rgb: (u8, u8, u8)) -> windows::core::Result<HICON> {
-    const N: i32 = 32;
+/// The tray's icon size in pixels: 16 at 100 % scaling, 24 at 150 %, 32 at 200 %.
+fn tray_icon_size() -> u32 {
+    use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
+    let s = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) };
+    (s.max(16) as u32).min(64)
+}
+
+/// The Livepaper icon at `size` px in `ink`; `paused` runs from 0 (play mark) to 1 (pause mark).
+fn make_icon(size: u32, ink: [u8; 3], paused: f32) -> windows::core::Result<HICON> {
+    let n = size as i32;
+    let pixels = livepaper_core::icon::render(size, paused, &livepaper_core::icon::Style { ink, paper: None });
     unsafe {
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: N,
-                biHeight: -N,
+                biWidth: n,
+                biHeight: -n,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -94,15 +83,10 @@ fn make_icon(rgb: (u8, u8, u8)) -> windows::core::Result<HICON> {
         };
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
         let color = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
-        let px = std::slice::from_raw_parts_mut(bits as *mut u32, (N * N) as usize);
-        for y in 0..N {
-            for x in 0..N {
-                let a = (glyph(x, y) * 255.0) as u32;
-                px[(y * N + x) as usize] = (a << 24) | ((rgb.0 as u32) << 16) | ((rgb.1 as u32) << 8) | rgb.2 as u32;
-            }
-        }
-        let mask_bits = vec![0u8; (N * N / 8) as usize];
-        let mask = CreateBitmap(N, N, 1, 1, Some(mask_bits.as_ptr() as _));
+        std::slice::from_raw_parts_mut(bits as *mut u32, pixels.len()).copy_from_slice(&pixels);
+        // The mask is unused with a 32-bit image, but rows must be WORD-aligned.
+        let mask_bits = vec![0u8; ((n + 15) / 16 * 2 * n) as usize];
+        let mask = CreateBitmap(n, n, 1, 1, Some(mask_bits.as_ptr() as _));
         let info = ICONINFO { fIcon: true.into(), hbmMask: mask, hbmColor: color, ..Default::default() };
         let icon = CreateIconIndirect(&info);
         let _ = DeleteObject(HGDIOBJ(color.0));
@@ -121,19 +105,26 @@ fn copy_into(dst: &mut [u16], s: &str) {
     dst[i] = 0;
 }
 
+/// Time between frames of the play ↔ pause morph (about 8 frames).
+pub const ANIM_FRAME_MS: u32 = 30;
+
 pub struct Tray {
     hwnd: HWND,
-    light_glyph: HICON,
-    dark_glyph: HICON,
+    icon: HICON,
     tooltip: String,
     dark_icon: bool,
+    size: u32,
+    morph: Morph,
+    last_frame: Instant,
 }
 
 impl Tray {
     pub fn new(hwnd: HWND) -> windows::core::Result<Tray> {
-        let light_glyph = make_icon((255, 255, 255))?;
-        let dark_glyph = make_icon((32, 32, 32))?;
-        let mut t = Tray { hwnd, light_glyph, dark_glyph, tooltip: "Livepaper".into(), dark_icon: taskbar_is_light() };
+        let dark_icon = taskbar_is_light();
+        let size = tray_icon_size();
+        let morph = Morph::new(false);
+        let icon = make_icon(size, ink(dark_icon), morph.pos())?;
+        let mut t = Tray { hwnd, icon, tooltip: "Livepaper".into(), dark_icon, size, morph, last_frame: Instant::now() };
         t.add();
         TRAY_OWNER.store(hwnd.0 as isize, Ordering::SeqCst);
         Ok(t)
@@ -144,7 +135,38 @@ impl Tray {
     }
 
     fn icon(&self) -> HICON {
-        if self.dark_icon { self.dark_glyph } else { self.light_glyph }
+        self.icon
+    }
+
+    /// Draws the current frame and shows it.
+    fn redraw(&mut self) {
+        let Ok(new) = make_icon(self.size, ink(self.dark_icon), self.morph.pos()) else { return };
+        let mut nid = self.base();
+        nid.uFlags = NIF_ICON;
+        nid.hIcon = new;
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+            let _ = DestroyIcon(std::mem::replace(&mut self.icon, new));
+        }
+    }
+
+    /// Switches the icon between the play and pause marks. Returns true if a morph
+    /// started: call [`Tray::anim_step`] every [`ANIM_FRAME_MS`] until it returns false.
+    pub fn set_paused(&mut self, paused: bool) -> bool {
+        let start = self.morph.set_paused(paused);
+        if start {
+            self.last_frame = Instant::now();
+        }
+        start
+    }
+
+    /// Shows the next frame of the morph. Returns false once it has finished.
+    pub fn anim_step(&mut self) -> bool {
+        let ms = self.last_frame.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        self.last_frame = Instant::now();
+        let more = self.morph.step(ms.max(1));
+        self.redraw();
+        more
     }
 
     /// Adds the icon (again, after Explorer restarts).
@@ -174,15 +196,12 @@ impl Tray {
         }
     }
 
-    /// `dark` = draw the dark glyph (for a light taskbar).
+    /// `dark` = draw the dark glyph (for a light taskbar). Also picks up a change of
+    /// display scaling, which arrives with the same settings broadcast.
     pub fn set_theme_icon(&mut self, dark: bool) {
         self.dark_icon = dark;
-        let mut nid = self.base();
-        nid.uFlags = NIF_ICON;
-        nid.hIcon = self.icon();
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
-        }
+        self.size = tray_icon_size();
+        self.redraw();
     }
 
     /// A standard Windows notification (announced by screen readers).
@@ -208,8 +227,7 @@ impl Tray {
 impl Drop for Tray {
     fn drop(&mut self) {
         unsafe {
-            let _ = DestroyIcon(self.light_glyph);
-            let _ = DestroyIcon(self.dark_glyph);
+            let _ = DestroyIcon(self.icon);
         }
     }
 }
@@ -286,20 +304,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn glyph_has_outline_and_triangle() {
-        assert_eq!(glyph(3, 15), 1.0, "left border");
-        assert_eq!(glyph(16, 15), 1.0, "inside triangle");
-        assert_eq!(glyph(8, 15), 0.0, "screen interior");
-        assert_eq!(glyph(0, 0), 0.0, "corner");
-    }
-
-    #[test]
-    fn icons_can_be_created() {
-        let a = make_icon((255, 255, 255)).unwrap();
-        let b = make_icon((32, 32, 32)).unwrap();
-        unsafe {
-            let _ = DestroyIcon(a);
-            let _ = DestroyIcon(b);
+    fn icons_can_be_created_at_every_tray_size_and_frame() {
+        for size in [16, 20, 24, 30, 32, 40, 48, 64] {
+            for t in [0.0, 0.5, 1.0] {
+                let i = make_icon(size, ink(true), t).unwrap();
+                unsafe {
+                    let _ = DestroyIcon(i);
+                }
+            }
         }
+        assert!((16..=64).contains(&tray_icon_size()));
     }
 }

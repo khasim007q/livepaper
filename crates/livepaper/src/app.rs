@@ -49,6 +49,8 @@ const TIMER_RECORDING: usize = 3;
 /// 80–90 MB until Windows runs short of memory.
 const SETTLE_TRIM_MS: u32 = 5_000;
 const TIMER_SETTLE: usize = 4;
+/// Frames of the tray icon's play ↔ pause morph.
+const TIMER_ICON: usize = 5;
 
 /// Tray notifications (NOTIFYICON_VERSION_4): left click / keyboard select.
 const NIN_SELECT: u32 = WM_USER;
@@ -495,8 +497,23 @@ impl App {
     }
 
     fn update_tooltip(&mut self) {
-        let t = ui_model::tooltip(&self.views(), self.cfg.paused);
+        let views = self.views();
+        let t = ui_model::tooltip(&views, self.cfg.paused);
         self.tray.set_tooltip(&t);
+        // The icon morphs between its play and pause marks; the timer runs only during the morph.
+        if self.tray.set_paused(ui_model::icon_paused(&views, self.cfg.paused)) {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_ICON, tray::ANIM_FRAME_MS, None);
+            }
+        }
+    }
+
+    fn on_icon_timer(&mut self) {
+        if !self.tray.anim_step() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_ICON);
+            }
+        }
     }
 
     fn menu(&mut self) -> Vec<ui_model::MenuItem> {
@@ -822,6 +839,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER if wp.0 == TIMER_SETTLE => {
             with_app(|a| a.on_settle_timer());
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_ICON => {
+            with_app(|a| a.on_icon_timer());
             LRESULT(0)
         }
         WM_TIMER if wp.0 == TIMER_TOPOLOGY => {

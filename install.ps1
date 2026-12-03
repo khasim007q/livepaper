@@ -43,7 +43,16 @@ $StartMenuLink = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\L
 Add-Type -Namespace Livepaper -Name Win32 -MemberDefinition @'
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string name);
 [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr result);
+[DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern void SHChangeNotify(int id, uint flags, string a, IntPtr b);
 '@
+
+function Update-ShellIcons([string[]]$Paths) {
+    # Explorer keeps icons in memory by file path; after replacing the exe it would
+    # keep showing the old icon. Tell it these files changed, then that icons in
+    # general may have, so it reloads them.
+    foreach ($p in $Paths) { [Livepaper.Win32]::SHChangeNotify(0x2000, 0x0005, $p, [IntPtr]::Zero) } # SHCNE_UPDATEITEM, SHCNF_PATHW
+    [Livepaper.Win32]::SHChangeNotify(0x08000000, 0x1000, $null, [IntPtr]::Zero) # SHCNE_ASSOCCHANGED, SHCNF_FLUSH
+}
 
 function Stop-Livepaper {
     # Ask the running copy to quit the way Windows does at sign-out: it restores
@@ -101,6 +110,7 @@ $link.WorkingDirectory = $InstallDir
 $link.Description = 'Live video wallpaper'
 $link.IconLocation = "$Exe,0"
 $link.Save()
+Update-ShellIcons @($Exe, $DesktopLink)
 Write-Host "Created desktop shortcut $DesktopLink"
 
 # 4. Start with Windows

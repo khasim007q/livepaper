@@ -65,6 +65,10 @@ The Task 15 spike-rule ruling was later reversed by the final-review fix (spikes
 
   The decoder also stops on Media Foundation's error flag rather than retrying. No test fixture can raise that flag, so that path was checked by reading only.
   - Cost if wrong: a genuine hold longer than 5 s in a variable-frame-rate video is cut short.
+- **Later (icon):** the tray icon animates only while it changes: a 240 ms play ↔ pause morph, about 8 frames, then no timer. A loop running the whole time would wake the UI thread constantly and break the "no wake-ups while paused" target.
+  - Every monitor paused (covered, locked, fullscreen app) counts as paused, so the icon also changes when a window covers the wallpaper.
+  - The exe icon is rendered by the same code at build time and linked in as a .res file (MSVC only).
+  - Cost if wrong: a user who wants a constantly moving icon gets a still one.
 - **Final:** the reviewer's "Declined to judge" items all stand — each is either a spec decision (one-window covering rule, acrylic windows, left-click pause, battery saver on AC) or already recorded as a measured result (91 MB working set, 300 MB CPU decode, untested desktop cases left to the user's checks) — cost if wrong: those behaviours ship as described.
 
 ## Deferred minor findings (final review)
