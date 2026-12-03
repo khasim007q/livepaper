@@ -11,8 +11,8 @@ the steps are written so you can do them in a few minutes each.
 
 ## 1. Build and tests
 
-**Measured.** `cargo test --workspace`: 126 passed, 0 failed (livepaper 70, livepaper-analyze
-32, livepaper-core 24), after the final-review fixes. `cargo build --workspace --release`: clean.
+**Measured.** `cargo test --workspace`: 136 passed, 0 failed (livepaper 76, livepaper-analyze
+32, livepaper-core 28), after the loop-freeze fixes. `cargo build --workspace --release`: clean.
 `livepaper.exe` is 739 KB and `livepaper-analyze.exe` is 409 KB.
 
 ## 2. §6 targets (1080p30 H.264 clip, hardware decode)

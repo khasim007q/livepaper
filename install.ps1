@@ -78,7 +78,11 @@ if ($Uninstall) {
 $Built = Join-Path $PSScriptRoot 'target\release\livepaper.exe'
 if (-not $NoBuild) {
     Write-Host 'Building livepaper.exe (release)...'
-    cargo build --release -p livepaper --manifest-path (Join-Path $PSScriptRoot 'Cargo.toml')
+    # cargo writes progress to stderr; when that is redirected, Windows PowerShell
+    # turns each line into an error, so only the exit code decides here.
+    $ErrorActionPreference = 'Continue'
+    cargo build --release -p livepaper --manifest-path (Join-Path $PSScriptRoot 'Cargo.toml') 2>&1 | ForEach-Object { "$_" }
+    $ErrorActionPreference = 'Stop'
     if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
 }
 if (-not (Test-Path $Built)) { throw "No exe at $Built. Run without -NoBuild." }

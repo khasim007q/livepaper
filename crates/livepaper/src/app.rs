@@ -441,6 +441,7 @@ impl App {
         let snaps = visibility::snapshot_windows();
         let works: Vec<(String, livepaper_core::geometry::Rect)> = self.monitors.iter().map(|m| (m.id.clone(), m.work)).collect();
         let covered = visibility::covered_monitors(&snaps, &works);
+        visibility::set_covered(!covered.is_empty());
         let fullscreen = visibility::fullscreen_app_monitor();
         for m in &self.monitors {
             let r = self.reasons.entry(m.id.clone()).or_default();

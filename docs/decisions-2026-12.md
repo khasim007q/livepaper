@@ -57,6 +57,14 @@ The Task 15 spike-rule ruling was later reversed by the final-review fix (spikes
 - **Final:** the 2 s attach-retry timer (when Explorer's desktop window isn't found) is verified by reading only — attach can't be made to fail in a test without faking Explorer — if wrong, the wallpaper stays off after a slow Explorer start until the next display change.
 - **Final:** device-removed detection (GetDeviceRemovedReason) is not exercised by a test — D3D11 has no API to force removal — if it misdetects, the old behaviour returns (frozen wallpaper / "can't play" after a driver update).
 - **Final:** verified by reading only — the test fixtures can't produce a mid-stream decode error or a non-seekable file — if wrong, such files still freeze silently.
+- **Later (frozen picture after a few loops, user report):** not reproduced. The file was a web-player download that has since been deleted. 45 s runs on B-frame, 1080p and fragmented MP4s, plus pause/trim stress, all looped cleanly. Four guards were added instead:
+  1. The clock re-anchors when a frame is due more than 5 s ahead or 1 s behind, i.e. a timestamp jump.
+  2. The loop length is measured from the first frame's timestamp, not from 0.
+  3. A rewind that yields no frame reopens the file instead of freezing on the last frame.
+  4. Hide and close events re-check visibility while a window covers a monitor, and cloak events always do.
+
+  The decoder also stops on Media Foundation's error flag rather than retrying. No test fixture can raise that flag, so that path was checked by reading only.
+  - Cost if wrong: a genuine hold longer than 5 s in a variable-frame-rate video is cut short.
 - **Final:** the reviewer's "Declined to judge" items all stand — each is either a spec decision (one-window covering rule, acrylic windows, left-click pause, battery saver on AC) or already recorded as a measured result (91 MB working set, 300 MB CPU decode, untested desktop cases left to the user's checks) — cost if wrong: those behaviours ship as described.
 
 ## Deferred minor findings (final review)

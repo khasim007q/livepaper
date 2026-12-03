@@ -3,7 +3,9 @@
 //! Nothing here polls. WinEvent hooks fire on foreground changes, minimize and
 //! restore, and on moves of the *foreground* window only (the location hook is
 //! scoped to that window's process and thread, so mouse movement elsewhere never
-//! wakes us). Each event posts one coalesced message; the app then takes a
+//! wakes us), and on windows being cloaked (another virtual desktop). Hides and
+//! closes are hooked only while a window covers a monitor. Each event posts one
+//! coalesced message; the app then takes a
 //! snapshot of the top-level windows and decides which monitors are covered.
 
 use super::events::WM_VISIBILITY;
@@ -128,6 +130,7 @@ pub fn fullscreen_app_monitor() -> Option<String> {
 thread_local! {
     static NOTIFY: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static LOCATION_HOOK: Cell<HWINEVENTHOOK> = const { Cell::new(HWINEVENTHOOK(std::ptr::null_mut())) };
+    static HIDE_HOOKS: Cell<Vec<HWINEVENTHOOK>> = const { Cell::new(Vec::new()) };
 }
 
 /// Set while a `WM_VISIBILITY` is queued, so bursts of events post only one.
@@ -167,19 +170,57 @@ fn rehook_location(fg: HWND) {
     });
 }
 
-unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
-    match event {
-        EVENT_SYSTEM_FOREGROUND => {
-            rehook_location(hwnd);
-            post_check();
-        }
-        EVENT_OBJECT_LOCATIONCHANGE => {
-            // Only the window itself moving, not its caret or child objects.
-            if id_object == OBJID_WINDOW.0 && id_child == CHILDID_SELF as i32 {
-                post_check();
+/// Set while some monitor is paused because a window covers it.
+static WATCH_HIDES: AtomicBool = AtomicBool::new(false);
+
+/// Called by the app (UI thread) after each check. While a window covers a monitor,
+/// hides and closes are hooked too, so a covering window that disappears without a
+/// focus change still resumes playback. Otherwise those hooks are off: they would
+/// wake us for every menu and tooltip.
+pub fn set_covered(any: bool) {
+    WATCH_HIDES.store(any, Ordering::Relaxed);
+    HIDE_HOOKS.with(|cell| {
+        let mut hooks = cell.take();
+        if any && hooks.is_empty() {
+            let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+            for e in [EVENT_OBJECT_HIDE, EVENT_OBJECT_DESTROY] {
+                let h = unsafe { SetWinEventHook(e, e, None, Some(on_event), 0, 0, flags) };
+                if !h.is_invalid() {
+                    hooks.push(h);
+                }
+            }
+        } else if !any {
+            for h in hooks.drain(..) {
+                unsafe {
+                    let _ = UnhookWinEvent(h);
+                }
             }
         }
-        _ => post_check(), // minimize start / end
+        cell.set(hooks);
+    });
+}
+
+/// Does this event call for a re-check? `itself` = the event is about a top-level
+/// window, not a caret, menu item or child control. Hides and closes happen all the
+/// time (menus, tooltips), so they count only while a covering window pauses us.
+pub fn event_needs_check(event: u32, itself: bool, watching_hides: bool) -> bool {
+    match event {
+        EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND => true,
+        EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED => itself,
+        EVENT_OBJECT_HIDE | EVENT_OBJECT_DESTROY => itself && watching_hides,
+        _ => false,
+    }
+}
+
+unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
+    if event == EVENT_SYSTEM_FOREGROUND {
+        rehook_location(hwnd);
+    }
+    // A window that is already gone can't be asked whether it was top-level; count it.
+    let top_level = !hwnd.is_invalid() && unsafe { !IsWindow(Some(hwnd)).as_bool() || GetAncestor(hwnd, GA_ROOT) == hwnd };
+    let itself = id_object == OBJID_WINDOW.0 && id_child == CHILDID_SELF as i32 && top_level;
+    if event_needs_check(event, itself, WATCH_HIDES.load(Ordering::Relaxed)) {
+        post_check();
     }
 }
 
@@ -198,6 +239,8 @@ impl Visibility {
             vec![
                 SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_event), 0, 0, flags),
                 SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, None, Some(on_event), 0, 0, flags),
+                // Rare: a window moving to another virtual desktop, or a UWP app suspending.
+                SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, None, Some(on_event), 0, 0, flags),
             ]
         };
         rehook_location(unsafe { GetForegroundWindow() });
@@ -209,6 +252,7 @@ impl Visibility {
 impl Drop for Visibility {
     fn drop(&mut self) {
         rehook_location(HWND(std::ptr::null_mut()));
+        set_covered(false);
         for h in self.hooks.drain(..) {
             unsafe {
                 let _ = UnhookWinEvent(h);
@@ -235,6 +279,23 @@ mod tests {
 
     fn mons() -> Vec<(String, Rect)> {
         vec![("m1".into(), r(0, 0, 2560, 1392)), ("m2".into(), r(2560, 0, 4480, 1032))]
+    }
+
+    #[test]
+    fn which_window_events_trigger_a_check() {
+        let me = |event, itself, watching| event_needs_check(event, itself, watching);
+        assert!(me(EVENT_SYSTEM_FOREGROUND, true, false));
+        assert!(me(EVENT_SYSTEM_MINIMIZESTART, true, false));
+        assert!(me(EVENT_OBJECT_LOCATIONCHANGE, true, false));
+        assert!(!me(EVENT_OBJECT_LOCATIONCHANGE, false, true), "caret or child moves");
+        // A covering window moved to another virtual desktop or suspended.
+        assert!(me(EVENT_OBJECT_CLOAKED, true, false));
+        assert!(me(EVENT_OBJECT_UNCLOAKED, true, false));
+        // A covering window hidden or closed without a focus change: only matters while paused.
+        assert!(me(EVENT_OBJECT_HIDE, true, true));
+        assert!(me(EVENT_OBJECT_DESTROY, true, true));
+        assert!(!me(EVENT_OBJECT_HIDE, true, false), "menus and tooltips hide all the time");
+        assert!(!me(EVENT_OBJECT_DESTROY, false, true));
     }
 
     #[test]

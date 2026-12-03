@@ -230,6 +230,10 @@ impl Decoder {
         loop {
             let (mut flags, mut ts, mut sample) = (0u32, 0i64, None);
             unsafe { self.reader.ReadSample(VIDEO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))? };
+            if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                // The reader has stopped for good; asking again would spin here forever.
+                return Err(windows::core::Error::from_hresult(MF_E_INVALIDREQUEST));
+            }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                 return Ok(None);
             }
@@ -435,6 +439,42 @@ pub(crate) mod tests {
         assert_eq!(pts.len(), 60);
         assert!(pts.windows(2).all(|w| w[0] <= w[1]));
         assert!((pts[59] - 1_966_667).abs() <= 1_000, "last pts {}", pts[59]);
+    }
+
+    /// A file damaged partway through must end in frames, an end or an error, never a hang.
+    #[test]
+    fn damaged_middle_never_hangs() {
+        let _mf = MfRuntime::start().unwrap();
+        let src = fixture(60);
+        let mut bytes = std::fs::read(&src).unwrap();
+        let mdat = bytes.windows(4).position(|w| w == b"mdat").unwrap();
+        let (from, to) = (mdat + (bytes.len() - mdat) / 3, mdat + (bytes.len() - mdat) * 2 / 3);
+        for (i, b) in bytes[from..to].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(151) ^ 0x5a;
+        }
+        let file = std::env::temp_dir().join(format!("livepaper-damaged-{}.mp4", std::process::id()));
+        std::fs::write(&file, bytes).unwrap();
+        for force_software in [false, true] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let f = file.clone();
+            std::thread::spawn(move || {
+                let _mf = MfRuntime::start().unwrap();
+                let gpu = primary_gpu();
+                let r = Decoder::open(&f, &gpu, (1920, 1080), force_software).map_err(|e| e.to_string()).and_then(|mut d| {
+                    let mut n = 0;
+                    loop {
+                        match d.next() {
+                            Ok(Some(_)) => n += 1,
+                            Ok(None) => return Ok(n),
+                            Err(e) => return Err(e.message()),
+                        }
+                    }
+                });
+                let _ = tx.send(r);
+            });
+            let r = rx.recv_timeout(std::time::Duration::from_secs(15));
+            assert!(r.is_ok(), "decoder hung (software: {force_software})");
+        }
     }
 
     #[test]
