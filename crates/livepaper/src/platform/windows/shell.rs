@@ -50,3 +50,11 @@ pub fn open_folder(path: &Path) {
         ShellExecuteW(None, w!("open"), &HSTRING::from(path.as_os_str()), None, None, SW_SHOWNORMAL);
     }
 }
+
+/// Opens Explorer on the file's folder with the file selected.
+pub fn show_in_folder(file: &Path) {
+    let args = HSTRING::from(format!("/select,\"{}\"", file.display()));
+    unsafe {
+        ShellExecuteW(None, w!("open"), w!("explorer.exe"), &args, None, SW_SHOWNORMAL);
+    }
+}

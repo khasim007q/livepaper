@@ -161,7 +161,7 @@ fn cpu_decoder_threads(size: (u32, u32), fps: f64) -> u32 {
 }
 
 /// The codec settings of the decoder the reader built for the video stream, if it has them.
-fn decoder_codec_api(reader: &IMFSourceReader) -> Option<ICodecAPI> {
+pub(crate) fn decoder_codec_api(reader: &IMFSourceReader) -> Option<ICodecAPI> {
     let ex: IMFSourceReaderEx = reader.cast().ok()?;
     for i in 0.. {
         let (mut category, mut t) = (GUID::zeroed(), None);
@@ -174,7 +174,7 @@ fn decoder_codec_api(reader: &IMFSourceReader) -> Option<ICodecAPI> {
 }
 
 /// Best effort: a decoder that doesn't take the setting keeps its default.
-fn limit_worker_threads(reader: &IMFSourceReader, threads: u32) {
+pub(crate) fn limit_worker_threads(reader: &IMFSourceReader, threads: u32) {
     let Some(api) = decoder_codec_api(reader) else { return };
     let mut v = VARIANT::default();
     unsafe {

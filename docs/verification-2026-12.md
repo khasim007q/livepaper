@@ -11,9 +11,11 @@ the steps are written so you can do them in a few minutes each.
 
 ## 1. Build and tests
 
-**Measured.** `cargo test --workspace`: 151 passed, 0 failed (livepaper 82, livepaper-analyze
-32, livepaper-core 37), after the CPU-decode memory fix. `cargo build --workspace --release`: clean.
-`livepaper.exe` is 1,054 KB (739 KB before the embedded icons; the 256 px image alone is 256 KB)
+**Measured.** `cargo test --workspace`: 185 passed, 0 failed (livepaper 106, livepaper-analyze
+32, livepaper-core 47), after the Previous wallpapers window (151 after the CPU-decode memory fix).
+`cargo build --workspace --release`: clean.
+`livepaper.exe` is 1,181 KB (1,054 KB before the Previous wallpapers window; 739 KB before the
+embedded icons, of which the 256 px image alone is 256 KB)
 and `livepaper-analyze.exe` is 409 KB.
 
 ## 2. §6 targets (1080p30 H.264 clip, hardware decode)
@@ -148,7 +150,8 @@ what you saw.
    **The menu lists only the monitors that are on, "Same file on all monitors…" appears only
    with two monitors, and Win+B → arrow keys → Enter (or the Menu key) opens and operates it.
    Narrator reads every item.**
-2. **Choose a video** for Monitor 1. **It plays behind the desktop icons.** Switch Fill/Fit.
+2. **Choose a video** for Monitor 1 (Choose wallpaper… → Choose another file…). **It plays
+   behind the desktop icons.** Switch Fill/Fit.
    **The change shows immediately.** Press Win+D so the desktop is visible, wait 10 s, and
    look at Livepaper in Task Manager (Details tab or Processes): **Memory under 60 MB**
    (expected about 10–20 MB for a 1080p video).
@@ -177,3 +180,34 @@ what you saw.
 15. **Record telemetry ▸ Monitor 1 only** (with two monitors): **Monitor 2 freezes on its last
     frame while recording and resumes after Stop**; a "Telemetry saved" notification names the
     file; `livepaper-analyze report <file>` writes an HTML report next to it.
+16. **Choose wallpaper…** (in a monitor's submenu). **The "Previous wallpapers for Monitor N"
+    window opens on that monitor, listing the wallpapers chosen before, newest first.**
+17. **Previews and List.** **The tiles move (about 15 frames a second) and the current one says
+    "▶ Playing"; GIFs say "GIF".** Click List: **a table with a still picture, Name, Type, Size
+    and Last used.** Close and reopen: **it opens in the view you left it in.**
+18. **Click a wallpaper** (or select it and press Enter). **It plays at once, "▶ Playing" moves
+    to it, and the window stays open.** Right-click: **Remove from this list / Show in folder
+    work.** Delete removes the selected one; Esc closes the window.
+19. **Narrator** (Win+Ctrl+Enter) with the window open: **Tab moves Previews/List → Choose
+    another file… → the list, and the arrow keys read each wallpaper's name.**
+20. **After closing the window**, wait 10 s: **Task Manager shows Livepaper back at its idle
+    memory (a few MB) and 0 % CPU.**
+
+## 6. Previous wallpapers window
+
+**Measured** (release build, window opened off-screen in a test process with 12 previews, 6 of
+them in view and moving; the test process itself idles at 0.2 MB and 10 threads):
+
+| | Working set | Threads | CPU |
+|---|---|---|---|
+| Before opening | 0.2 MB | 10 | — |
+| Open, tiles moving | 45 MB | 25 | about 3 % of one core |
+| 10 s after closing (after the one-off trim) | 0.2 MB | 10 | 0 |
+
+- Before each preview reader was held to one decoder thread, the open window used 80 MB and
+  104 threads (Media Foundation gave every tile one decoder thread per core).
+- **Installed app, window never opened:** 3.4 MB and 28 threads 20 s after start, against
+  3.3 MB and 28 threads for the previous build. The upgrade seeded the history with the two
+  monitors' current files; no preview is made until the window opens or a file is chosen.
+- The window was also rendered to an image in both views (dark theme) and checked by eye:
+  tiles, badges, labels, column widths and heading colours.
