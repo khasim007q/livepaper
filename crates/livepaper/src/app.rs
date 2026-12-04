@@ -6,6 +6,8 @@
 //! are handled normally.
 
 use crate::platform::windows::decoder::DecodePath;
+use crate::platform::windows::history_window::{self, ItemView, Target, WindowEvent};
+use crate::platform::windows::preview;
 use crate::platform::windows::events::*;
 use crate::platform::windows::monitors::{self, AdapterId, MonitorInfo};
 use crate::platform::windows::playback::{self, Assignment, PlaybackCmd, PlaybackEvent, PlaybackHandle, SendHwnd, StatsTable};
@@ -16,6 +18,7 @@ use crate::platform::windows::{desktop, gif, shell};
 use crate::reconcile::{ThreadAction, diff_threads, needs_rebuild, plan_assignments};
 use crate::ui_model::{self, MenuCmd, MonitorStatus, MonitorView, PauseReasons};
 use livepaper_core::config::{Config, FitMode};
+use livepaper_core::history::{self, RecentEntry};
 use livepaper_core::paths;
 use livepaper_core::telemetry::RecordMode;
 use std::cell::RefCell;
@@ -24,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Threading::GetCurrentProcess;
@@ -78,6 +81,35 @@ fn is_gif(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"))
 }
 
+/// A preview made for the Previous wallpapers window.
+struct PreviewDone {
+    /// The history entry's file.
+    file: PathBuf,
+    result: Result<preview::Made, String>,
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// The monitor ids a pick in the Previous wallpapers window goes to.
+fn history_ids(target: &Target, monitors: &[MonitorInfo]) -> Vec<String> {
+    monitors.iter().filter(|m| matches!(target, Target::All) || *target == Target::Monitor(m.number)).map(|m| m.id.clone()).collect()
+}
+
+/// Removes the history entry of a file that failed to play: the file itself or, for a GIF,
+/// the video it plays as. False if there was none.
+fn forget_failed(recent: &mut Vec<RecentEntry>, failed: &Path) -> bool {
+    let before = recent.len();
+    recent.retain(|e| !(history::same_path(&e.file, failed) || e.plays.as_deref().is_some_and(|p| history::same_path(p, failed))));
+    recent.len() != before
+}
+
+/// The video a history entry's preview is made from: for a GIF, its converted MP4.
+fn preview_source(e: &RecentEntry) -> &Path {
+    e.plays.as_deref().unwrap_or(&e.file)
+}
+
 struct GifDone {
     monitor_ids: Vec<String>,
     gif: PathBuf,
@@ -109,6 +141,11 @@ pub struct App {
     events: Arc<Mutex<VecDeque<PlaybackEvent>>>,
     gif_tx: Sender<GifDone>,
     gif_rx: Receiver<GifDone>,
+    preview_tx: Sender<PreviewDone>,
+    preview_rx: Receiver<PreviewDone>,
+    /// History entries waiting for a preview: (entry file, video to preview). One at a time.
+    preview_queue: VecDeque<(PathBuf, PathBuf)>,
+    preview_busy: bool,
     /// Files that failed this session; not retried until chosen again.
     failed: HashSet<PathBuf>,
     /// Files already reported (missing / CPU decoding) this session.
@@ -137,6 +174,7 @@ enum AppEvent {
     ThemeChanged,
     Playback,
     GifDone,
+    PreviewDone,
     TaskbarCreated,
 }
 
@@ -149,6 +187,7 @@ fn apply_event(a: &mut App, e: AppEvent) {
         AppEvent::ThemeChanged => a.tray.set_theme_icon(tray::taskbar_is_light()),
         AppEvent::Playback => a.on_playback_events(),
         AppEvent::GifDone => a.on_gif_done(),
+        AppEvent::PreviewDone => a.on_preview_done(),
         AppEvent::TaskbarCreated => {
             // Explorer restarted: re-add the icon; its desktop windows are new too.
             a.tray.add();
@@ -192,6 +231,7 @@ pub fn run() -> windows::core::Result<()> {
     desktop::set_lost_notify(hwnd);
     let tray = Tray::new(hwnd)?;
     let (gif_tx, gif_rx) = channel();
+    let (preview_tx, preview_rx) = channel();
     let cfg_path = paths::config_path();
     let app = App {
         hwnd,
@@ -214,6 +254,10 @@ pub fn run() -> windows::core::Result<()> {
         events: Arc::new(Mutex::new(VecDeque::new())),
         gif_tx,
         gif_rx,
+        preview_tx,
+        preview_rx,
+        preview_queue: VecDeque::new(),
+        preview_busy: false,
         failed: HashSet::new(),
         reported: HashSet::new(),
         recorder: None,
@@ -226,6 +270,9 @@ pub fn run() -> windows::core::Result<()> {
     unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if history_window::pre_translate(&msg) {
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -247,6 +294,11 @@ impl App {
         self.apply();
         self.visibility = Some(Visibility::install(self.hwnd));
         self.os = Some(OsNotifications::register(self.hwnd));
+        if !self.cfg.recent_seeded {
+            // Upgrading: start the Previous wallpapers list with what's on the monitors now.
+            self.cfg.seed_recent(&paths::cache_dir(), unix_now());
+            self.save();
+        }
         if !self.cfg.first_run_done {
             let _ = shell::ensure_start_menu_shortcut();
             self.tray.notify("Livepaper", FIRST_RUN_TEXT);
@@ -594,17 +646,27 @@ impl App {
             });
             return;
         }
+        self.assign(ids, &file, None);
+    }
+
+    /// Points the monitors at a playable `file` and puts it first in the history. For a GIF,
+    /// `file` is its converted MP4 and `gif` the file the user chose.
+    fn assign(&mut self, ids: Vec<String>, file: &Path, gif: Option<&Path>) {
         for id in ids {
-            self.cfg.monitor_entry(&id).file = Some(file.clone());
+            self.cfg.monitor_entry(&id).file = Some(file.to_owned());
         }
+        let chosen = gif.unwrap_or(file);
+        history::touch(&mut self.cfg.recent, chosen, gif.map(|_| file), unix_now());
         self.save();
         self.apply();
+        self.queue_preview(chosen);
+        self.refresh_history_window();
     }
 
     fn on_gif_done(&mut self) {
         while let Ok(d) = self.gif_rx.try_recv() {
             match d.result {
-                Ok(mp4) => self.set_file(d.monitor_ids, mp4),
+                Ok(mp4) => self.assign(d.monitor_ids, &mp4, Some(&d.gif)),
                 Err(e) => self.tray.notify("Livepaper", &couldnt_convert_text(&file_name(&d.gif), &e)),
             }
         }
@@ -619,6 +681,10 @@ impl App {
                     if self.failed.insert(file.clone()) {
                         self.tray.notify("Livepaper", &cant_play_text(&file_name(&file)));
                         reapply = true;
+                    }
+                    if forget_failed(&mut self.cfg.recent, &file) {
+                        self.save();
+                        self.refresh_history_window();
                     }
                 }
                 PlaybackEvent::DecodePath { monitor_id, file, path } => {
@@ -670,6 +736,12 @@ impl App {
         }
         self.monitors = monitors;
         self.host = host;
+        // The Previous wallpapers window was for a monitor that's gone.
+        if let Some(Target::Monitor(n)) = history_window::target()
+            && self.monitor_by_number(n).is_none()
+        {
+            history_window::close();
+        }
         if had_windows {
             desktop::repaint_wallpaper();
         }
@@ -677,10 +749,142 @@ impl App {
         self.on_visibility();
     }
 
-    fn handle(&mut self, cmd: MenuCmd) -> Option<PendingDialog> {
+    /// The Previous wallpapers window's items for `target`, most recent first. Files that
+    /// no longer exist are left out (and kept in the history).
+    fn history_items(&self, target: &Target) -> Vec<ItemView> {
+        let now = unix_now();
+        let cache = paths::cache_dir();
+        let on_screen: Vec<PathBuf> = history_ids(target, &self.monitors).iter().filter_map(|id| self.cfg.monitor(id)?.file.clone()).collect();
+        history::visible(&self.cfg.recent, Path::exists)
+            .into_iter()
+            .map(|e| ItemView {
+                name: file_name(&e.file),
+                is_gif: is_gif(&e.file),
+                size: e.size,
+                last_used: history_window::last_used_label(e.last_used, now),
+                playing: on_screen.iter().any(|f| history::find_playing(std::slice::from_ref(&e), f).is_some()),
+                preview: preview::preview_path(preview_source(&e), &cache).ok().filter(|p| p.exists()),
+                file: e.file,
+            })
+            .collect()
+    }
+
+    /// Shows the history's current state in the window, if it's open.
+    fn refresh_history_window(&self) {
+        if let Some(t) = history_window::target() {
+            history_window::update(self.history_items(&t));
+        }
+    }
+
+    /// Before the window opens: deletes previews no entry uses, and queues the missing ones.
+    fn prepare_history(&mut self) {
+        let cache = paths::cache_dir();
+        let keep: HashSet<PathBuf> = self.cfg.recent.iter().filter_map(|e| preview::preview_path(preview_source(e), &cache).ok()).collect();
+        if let Ok(dir) = std::fs::read_dir(cache.join("previews")) {
+            for f in dir.flatten().map(|d| d.path()) {
+                // A `.part` may be a preview being written right now; make_preview clears stale ones.
+                if f.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")) && !keep.contains(&f) {
+                    let _ = std::fs::remove_file(&f);
+                }
+            }
+        }
+        let files: Vec<PathBuf> = history::visible(&self.cfg.recent, Path::exists).into_iter().map(|e| e.file).collect();
+        for f in files {
+            self.queue_preview(&f);
+        }
+    }
+
+    /// Queues the preview of a history entry unless it (and the video's size) exists already.
+    fn queue_preview(&mut self, file: &Path) {
+        let Some(e) = self.cfg.recent.iter().find(|e| history::same_path(&e.file, file)) else { return };
+        let src = preview_source(e).to_owned();
+        let made = e.size.is_some() && preview::preview_path(&src, &paths::cache_dir()).is_ok_and(|p| p.exists());
+        if made || !src.exists() || self.preview_queue.iter().any(|(f, _)| history::same_path(f, file)) {
+            return;
+        }
+        self.preview_queue.push_back((file.to_owned(), src));
+        self.start_next_preview();
+    }
+
+    /// Makes the next queued preview on a thread of its own, which ends when it's done.
+    fn start_next_preview(&mut self) {
+        if self.preview_busy {
+            return;
+        }
+        let Some((file, src)) = self.preview_queue.pop_front() else { return };
+        self.preview_busy = true;
+        let tx = self.preview_tx.clone();
+        let hwnd = SendHwnd(self.hwnd);
+        std::thread::spawn(move || {
+            let result = {
+                let _mf = livepaper_core::media::MfRuntime::start();
+                preview::make_preview(&src, &paths::cache_dir())
+            };
+            let _ = tx.send(PreviewDone { file, result });
+            let h = hwnd;
+            unsafe {
+                let _ = PostMessageW(Some(h.0), WM_PREVIEW_DONE, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    fn on_preview_done(&mut self) {
+        let mut any = false;
+        while let Ok(d) = self.preview_rx.try_recv() {
+            self.preview_busy = false;
+            if let Ok(made) = d.result
+                && let Some(e) = self.cfg.recent.iter_mut().find(|e| history::same_path(&e.file, &d.file))
+            {
+                e.size = Some(made.native);
+                any = true;
+            }
+        }
+        if any {
+            self.save();
+            self.refresh_history_window();
+        }
+        self.start_next_preview();
+    }
+
+    /// What the user did in the Previous wallpapers window (all but Choose and Closed,
+    /// which are handled without the app borrowed).
+    fn on_history_event(&mut self, ev: WindowEvent) {
+        match ev {
+            WindowEvent::Pick(file) => self.pick_from_history(file),
+            WindowEvent::Remove(file) => {
+                let Some(e) = self.cfg.recent.iter().find(|e| history::same_path(&e.file, &file)).cloned() else { return };
+                if let Ok(p) = preview::preview_path(preview_source(&e), &paths::cache_dir()) {
+                    let _ = std::fs::remove_file(p);
+                }
+                history::remove(&mut self.cfg.recent, &file);
+                self.save();
+                self.refresh_history_window();
+            }
+            WindowEvent::ShowInFolder(file) => shell::show_in_folder(&file),
+            WindowEvent::ViewChanged(v) => {
+                self.cfg.ui.history_view = v;
+                self.save();
+            }
+            WindowEvent::ChooseFile | WindowEvent::Closed => {}
+        }
+    }
+
+    /// Applies `file` to the monitors the window is for.
+    fn pick_from_history(&mut self, file: PathBuf) {
+        let Some(target) = history_window::target() else { return };
+        let ids = history_ids(&target, &self.monitors);
+        if !ids.is_empty() {
+            self.set_file(ids, file);
+        }
+    }
+
+    fn handle(&mut self, cmd: MenuCmd) -> Option<PendingUi> {
         match cmd {
-            MenuCmd::ChooseFile(n) => return self.monitor_by_number(n).map(|m| PendingDialog { ids: vec![m.id.clone()], title: format!("Choose a video for Monitor {n}") }),
-            MenuCmd::SameFileAll => return Some(PendingDialog { ids: self.monitors.iter().map(|m| m.id.clone()).collect(), title: "Choose a video for all monitors".into() }),
+            MenuCmd::ChooseFile(n) => return self.monitor_by_number(n).map(|m| PendingUi::History(Target::Monitor(n), m.work)),
+            MenuCmd::SameFileAll => {
+                let primary = self.monitors.iter().find(|m| m.primary).or(self.monitors.first());
+                return primary.map(|m| PendingUi::History(Target::All, m.work));
+            }
             MenuCmd::SetFit(n, fit) => {
                 if let Some(id) = self.monitor_by_number(n).map(|m| m.id.clone()) {
                     self.cfg.monitor_entry(&id).fit = fit;
@@ -723,6 +927,7 @@ impl App {
             return;
         }
         self.shut_down = true;
+        history_window::close();
         self.stop_recording();
         self.visibility = None;
         self.os = None;
@@ -738,10 +943,10 @@ impl App {
     }
 }
 
-/// A file picker to show once the app is no longer borrowed.
-struct PendingDialog {
-    ids: Vec<String>,
-    title: String,
+/// A window to open once the app is no longer borrowed.
+enum PendingUi {
+    /// The Previous wallpapers window, centred in this work area.
+    History(Target, livepaper_core::geometry::Rect),
 }
 
 /// Shows the tray menu (outside any borrow) and carries out the choice.
@@ -750,9 +955,45 @@ fn show_menu_and_handle(hwnd: HWND) {
     let cmd = tray::show_menu(hwnd, &items);
     with_app(|a| a.menu_closed_at = Some(Instant::now()));
     let Some(cmd) = cmd else { return };
-    let Some(Some(dialog)) = with_app(|a| a.handle(cmd)) else { return };
-    if let Some(file) = tray::choose_file(hwnd, &dialog.title) {
-        with_app(|a| a.set_file(dialog.ids, file));
+    let Some(Some(pending)) = with_app(|a| a.handle(cmd)) else { return };
+    match pending {
+        PendingUi::History(target, work) => open_history(hwnd, target, work),
+    }
+}
+
+/// Opens (or retargets) the Previous wallpapers window. Creating it sends messages, so
+/// the app isn't borrowed meanwhile.
+fn open_history(hwnd: HWND, target: Target, work: livepaper_core::geometry::Rect) {
+    let Some((items, view)) = with_app(|a| {
+        a.prepare_history();
+        (a.history_items(&target), a.cfg.ui.history_view)
+    }) else {
+        return;
+    };
+    let _ = history_window::open(target, work, items, view, Box::new(move |e| on_window_event(hwnd, e)));
+}
+
+/// An event from the Previous wallpapers window. It can arrive while the app is borrowed
+/// (the app closes the window), so Closed needs nothing from it.
+fn on_window_event(hwnd: HWND, ev: WindowEvent) {
+    match ev {
+        WindowEvent::Closed => unsafe {
+            // Give back the window's memory (image lists, decoders) once, as after setup.
+            SetTimer(Some(hwnd), TIMER_SETTLE, SETTLE_TRIM_MS, None);
+        },
+        WindowEvent::ChooseFile => {
+            let Some(target) = history_window::target() else { return };
+            let title = match target {
+                Target::Monitor(n) => format!("Choose a video for Monitor {n}"),
+                Target::All => "Choose a video for all monitors".to_owned(),
+            };
+            if let Some(file) = tray::choose_file(history_window::hwnd().unwrap_or(hwnd), &title) {
+                with_app(|a| a.pick_from_history(file));
+            }
+        }
+        ev => {
+            with_app(|a| a.on_history_event(ev));
+        }
     }
 }
 
@@ -785,6 +1026,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_PLAYBACK => {
             deliver(AppEvent::Playback);
+            LRESULT(0)
+        }
+        WM_PREVIEW_DONE => {
+            deliver(AppEvent::PreviewDone);
             LRESULT(0)
         }
         WM_GIF_DONE => {
@@ -902,6 +1147,42 @@ mod tests {
             }
         });
         assert_eq!(cell.borrow().as_ref().unwrap(), &vec![AppEvent::Topology, AppEvent::Visibility]);
+    }
+
+    fn mon(id: &str, number: u32) -> MonitorInfo {
+        let rect = livepaper_core::geometry::Rect { left: 0, top: 0, right: 1920, bottom: 1080 };
+        MonitorInfo {
+            id: id.into(),
+            gdi_name: format!("\\\\.\\DISPLAY{number}"),
+            rect,
+            work: rect,
+            primary: number == 1,
+            adapter: AdapterId(1),
+            adapter_name: "GPU".into(),
+            number,
+            refresh_hz: 60,
+        }
+    }
+
+    #[test]
+    fn history_ids_follow_the_target() {
+        let ms = vec![mon("A", 1), mon("B", 2)];
+        assert_eq!(history_ids(&Target::Monitor(2), &ms), vec!["B".to_string()]);
+        assert_eq!(history_ids(&Target::All, &ms), vec!["A".to_string(), "B".to_string()]);
+        assert!(history_ids(&Target::Monitor(3), &ms).is_empty());
+    }
+
+    #[test]
+    fn playback_error_removes_history_entry() {
+        use livepaper_core::history::{RecentEntry, touch};
+        let mut recent: Vec<RecentEntry> = Vec::new();
+        touch(&mut recent, Path::new(r"C:\g\x.gif"), Some(Path::new(r"C:\cache\h.mp4")), 1);
+        touch(&mut recent, Path::new(r"C:\v\a.mp4"), None, 2);
+        assert!(forget_failed(&mut recent, Path::new(r"C:\Cache\H.mp4")));
+        assert_eq!(recent.len(), 1);
+        assert!(forget_failed(&mut recent, Path::new(r"C:\v\a.mp4")));
+        assert!(recent.is_empty());
+        assert!(!forget_failed(&mut recent, Path::new(r"C:\v\a.mp4")));
     }
 
     #[test]
