@@ -78,6 +78,16 @@ The Task 15 spike-rule ruling was later reversed by the final-review fix (spikes
   - Cost if wrong, WARP: CPU rises from about 7.3 % to 9–10 % of the machine in exchange for 185 MB less memory (report option 8 reverses it).
   - Cost if wrong, slow CPUs: a very slow CPU decoding 1080p60 on one thread could drop frames.
   - Test files always declare 30 fps, so the native-size thread test uses 4K30 (expects 2 threads; the scaled 720p output alone would give 1).
+- **Later (previous wallpapers):** a "Previous wallpapers" window replaces "Choose file…" (design in `superpowers/specs/2026-12-03-previous-wallpapers-design.md`).
+  1. One shared history of 12 wallpapers in `config.toml` (`[[recent]]`), newest first, for every monitor. A GIF is listed by its `.gif` and remembers the MP4 it plays as.
+  2. The menu item is now "Choose wallpaper…"; "Same file on all monitors…" opens the same window for all monitors. The file picker moved into the window ("Choose another file…").
+  3. Tiles loop small preview clips (256×144, 15 fps, 4 s, cached in `cache\previews`), made once on a short-lived thread. Only tiles in view move, from a 66 ms window timer, and only in Previews view while the window isn't minimized. Each preview decodes on one thread.
+  4. Built on Windows' list control, so the app now embeds the common controls version 6 manifest (also needed for the modern look).
+  5. Closing the window releases its timer, decoders and image lists, then trims the working set once, as after setup.
+
+  - Cost if wrong, shared history: someone who wants a separate list per monitor sees every monitor's wallpapers in each window.
+  - Cost if wrong, renamed item: users looking for "Choose file…" find it one click deeper, inside the window.
+  - Cost if wrong, previews: while the window is open it uses about 45 MB and 3 % of one core; a fully covered window keeps animating.
 - **Final:** the reviewer's "Declined to judge" items all stand — each is either a spec decision (one-window covering rule, acrylic windows, left-click pause, battery saver on AC) or already recorded as a measured result (91 MB working set, 300 MB CPU decode, untested desktop cases left to the user's checks) — cost if wrong: those behaviours ship as described.
 
 ## Deferred minor findings (final review)
