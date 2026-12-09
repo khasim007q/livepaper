@@ -134,7 +134,7 @@ pub fn build_menu(monitors: &[MonitorView], paused: bool, recording: Option<Reco
         menu.push(MenuItem::submenu(
             monitor_label(m),
             vec![
-                MenuItem::item("Choose file…", MenuCmd::ChooseFile(n)),
+                MenuItem::item("Choose wallpaper…", MenuCmd::ChooseFile(n)),
                 MenuItem::separator(),
                 MenuItem::item("Fill", MenuCmd::SetFit(n, FitMode::Fill)).checked(m.fit == FitMode::Fill),
                 MenuItem::item("Fit", MenuCmd::SetFit(n, FitMode::Fit)).checked(m.fit == FitMode::Fit),
@@ -273,9 +273,10 @@ mod tests {
         assert_eq!(monitor_label(&view(2, 1920, 1080, false, MonitorStatus::Empty)), "Monitor 2 — 1920×1080");
         let menu = build_menu(&[playing(1)], false, None, true);
         let l = labels(&menu);
-        for want in ["Choose file…", "Fill", "Fit", "Clear", "Pause", "Record telemetry", "All monitors", "Stop", "Open telemetry folder", "Start with Windows", "Quit"] {
+        for want in ["Choose wallpaper…", "Fill", "Fit", "Clear", "Pause", "Record telemetry", "All monitors", "Stop", "Open telemetry folder", "Start with Windows", "Quit"] {
             assert!(l.iter().any(|x| x == want), "missing {want}: {l:?}");
         }
+        assert!(!l.iter().any(|x| x == "Choose file…"), "old label still there: {l:?}");
         let auto = menu.iter().find(|i| i.label == "Start with Windows").unwrap();
         assert!(auto.checked);
         let paused = build_menu(&[playing(1)], true, None, false);

@@ -61,6 +61,12 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") || std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         return;
     }
+    // Windows' modern common controls (version 6): the list control's view switching and
+    // the current visual style. For every target, so test binaries get them too.
+    println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+    println!(
+        "cargo:rustc-link-arg=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
+    );
     let mut res = Vec::new();
     res_entry(&mut res, 0, 0, 0, &[]); // a .res file starts with an empty entry
     let mut group = Vec::new();

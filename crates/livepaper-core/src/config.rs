@@ -1,5 +1,6 @@
 //! Persistent user settings (`%APPDATA%\Livepaper\config.toml`).
 
+use crate::history::{self, HistoryView, RecentEntry};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -35,6 +36,21 @@ pub struct Config {
     pub first_run_done: bool,
     #[serde(default, rename = "monitor")]
     pub monitors: Vec<MonitorConfig>,
+    /// Wallpapers chosen before, most recent first.
+    #[serde(default, rename = "recent")]
+    pub recent: Vec<RecentEntry>,
+    /// The history has been seeded from the monitors' files (done once, on upgrade).
+    #[serde(default)]
+    pub recent_seeded: bool,
+    #[serde(default)]
+    pub ui: UiPrefs,
+}
+
+/// Remembered window choices.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiPrefs {
+    #[serde(default)]
+    pub history_view: HistoryView,
 }
 
 impl Config {
@@ -66,6 +82,22 @@ impl Config {
         let tmp = PathBuf::from(tmp);
         std::fs::write(&tmp, text)?;
         std::fs::rename(&tmp, path)
+    }
+
+    /// Once: starts the history with each monitor's current file. Files in Livepaper's
+    /// cache (converted GIFs, whose original path isn't known) are skipped.
+    pub fn seed_recent(&mut self, cache_dir: &Path, now: i64) {
+        if self.recent_seeded {
+            return;
+        }
+        let cache = cache_dir.to_string_lossy().to_lowercase();
+        let files: Vec<PathBuf> = self.monitors.iter().filter_map(|m| m.file.clone()).collect();
+        for f in files.iter().rev() {
+            if !f.to_string_lossy().to_lowercase().starts_with(&cache) {
+                history::touch(&mut self.recent, f, None, now);
+            }
+        }
+        self.recent_seeded = true;
     }
 
     pub fn monitor(&self, id: &str) -> Option<&MonitorConfig> {
@@ -131,6 +163,49 @@ pub(crate) mod tests {
         std::fs::write(&p, "this is = = not toml").unwrap();
         assert_eq!(Config::load(&p), Config::default());
         assert!(dir.join("config.toml.bad").exists());
+    }
+
+    #[test]
+    fn recent_roundtrips_with_view() {
+        use crate::history::{HistoryView, RecentEntry};
+        let dir = tempdir_in_target();
+        let p = dir.join("config.toml");
+        let mut c = Config::default();
+        c.recent = vec![
+            RecentEntry { file: r"C:\g\x.gif".into(), last_used: 5, plays: Some(r"C:\cache\h.mp4".into()), size: Some((800, 450)) },
+            RecentEntry { file: r"C:\vids\café.mp4".into(), last_used: 3, plays: None, size: None },
+        ];
+        c.recent_seeded = true;
+        c.ui.history_view = HistoryView::List;
+        c.save(&p).unwrap();
+        assert_eq!(Config::load(&p), c);
+    }
+
+    #[test]
+    fn old_config_without_recent_loads() {
+        let dir = tempdir_in_target();
+        let p = dir.join("config.toml");
+        std::fs::write(&p, "paused = true\n").unwrap();
+        let c = Config::load(&p);
+        assert!(c.paused);
+        assert!(c.recent.is_empty());
+        assert!(!c.recent_seeded);
+        assert_eq!(c.ui.history_view, crate::history::HistoryView::Previews);
+    }
+
+    #[test]
+    fn seed_recent_skips_cache_files_and_runs_once() {
+        let cache = PathBuf::from(r"C:\Users\x\AppData\Local\Livepaper\cache");
+        let mut c = Config::default();
+        c.monitor_entry("A").file = Some(r"C:\v\a.mp4".into());
+        c.monitor_entry("B").file = Some(cache.join("abc.mp4"));
+        c.seed_recent(&cache, 10);
+        assert_eq!(c.recent.len(), 1);
+        assert_eq!(c.recent[0].file, PathBuf::from(r"C:\v\a.mp4"));
+        assert!(c.recent_seeded);
+        c.recent.clear();
+        c.seed_recent(&cache, 11);
+        assert!(c.recent.is_empty());
     }
 
     #[test]

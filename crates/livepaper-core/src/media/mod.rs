@@ -73,10 +73,18 @@ impl<T: Copy> Drop for Bcrypt<T> {
 
 /// SHA-256 of a file's contents as lowercase hex, streamed in 1 MiB chunks.
 pub fn sha256_file(path: &Path) -> io::Result<String> {
+    sha256_reader(std::fs::File::open(path)?)
+}
+
+/// SHA-256 of `data` as lowercase hex.
+pub fn sha256_hex(data: &[u8]) -> String {
+    sha256_reader(data).expect("Windows' SHA-256 provider failed")
+}
+
+fn sha256_reader(mut file: impl Read) -> io::Result<String> {
     let fail = |s: windows::Win32::Foundation::NTSTATUS| -> io::Result<()> {
         if s.is_ok() { Ok(()) } else { Err(io::Error::other(format!("bcrypt failed: {:#x}", s.0))) }
     };
-    let mut file = std::fs::File::open(path)?;
     let mut alg = BCRYPT_ALG_HANDLE::default();
     fail(unsafe { BCryptOpenAlgorithmProvider(&mut alg, BCRYPT_SHA256_ALGORITHM, None, BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0)) })?;
     let _alg = Bcrypt(alg, |a| unsafe {
@@ -139,6 +147,11 @@ mod tests {
             sha256_file(&p).unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn sha256_hex_of_bytes() {
+        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 
     #[test]
