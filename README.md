@@ -264,4 +264,4 @@ Useful switches:
 
 ## License
 
-MIT, as declared in `Cargo.toml`.
+MIT. See [LICENSE](LICENSE).
