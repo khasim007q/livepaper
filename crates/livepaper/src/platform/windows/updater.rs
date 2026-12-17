@@ -897,7 +897,9 @@ mod tests {
 
     #[test]
     fn current_version_matches_pkg_version() {
-        assert_eq!(current_version(), Version { major: 0, minor: 2, patch: 0 });
+        let current = current_version();
+        assert_eq!(current.to_string(), env!("CARGO_PKG_VERSION"));
+        assert_eq!(Version::parse(env!("CARGO_PKG_VERSION")), Some(current));
     }
 
     #[test]

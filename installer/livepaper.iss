@@ -10,7 +10,7 @@
 ;     -> updates silently and relaunches livepaper.exe (opens Manager Window)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "0.2.1"
 #endif
 
 #define MyAppName "Livepaper"
@@ -33,6 +33,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
+SetupIconFile=livepaper.ico
 OutputDir=..\dist
 OutputBaseFilename=Livepaper-Setup-{#MyAppVersion}
 Compression=lzma2/ultra64
@@ -56,8 +57,8 @@ Source: "..\target\release\livepaper-analyze.exe"; DestDir: "{app}"; Flags: igno
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{userprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Comment: "Live video wallpaper"
-Name: "{userdesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Comment: "Live video wallpaper"; Tasks: desktopicon
+Name: "{userprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; IconIndex: 0; Comment: "Live video wallpaper"
+Name: "{userdesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; IconIndex: 0; Comment: "Live video wallpaper"; Tasks: desktopicon
 
 [Run]
 ; Sync the chosen "Start with Windows" state into both HKCU\...\Run and config.toml
@@ -92,6 +93,40 @@ function SendMessageTimeoutW(
   uTimeout: Cardinal;
   var lpdwResult: Cardinal): Cardinal;
   external 'SendMessageTimeoutW@user32.dll stdcall';
+
+procedure SHChangeNotifyPath(
+  wEventId: LongInt;
+  uFlags: Cardinal;
+  dwItem1: string;
+  dwItem2: Cardinal);
+  external 'SHChangeNotify@shell32.dll stdcall';
+
+procedure SHChangeNotifyNull(
+  wEventId: LongInt;
+  uFlags: Cardinal;
+  dwItem1: Cardinal;
+  dwItem2: Cardinal);
+  external 'SHChangeNotify@shell32.dll stdcall';
+
+procedure RefreshShellIcons();
+var
+  ExePath: string;
+  StartLink: string;
+  DesktopLink: string;
+begin
+  { Explorer caches icons by file path; notify it that the exe and shortcuts changed
+    so upgrades immediately display the new icon instead of a cached older logo. }
+  ExePath := ExpandConstant('{app}\{#MyAppExeName}');
+  StartLink := ExpandConstant('{userprograms}\{#MyAppName}.lnk');
+  DesktopLink := ExpandConstant('{userdesktop}\{#MyAppName}.lnk');
+  if FileExists(ExePath) then
+    SHChangeNotifyPath($00002000, $0005, ExePath, 0);
+  if FileExists(StartLink) then
+    SHChangeNotifyPath($00002000, $0005, StartLink, 0);
+  if FileExists(DesktopLink) then
+    SHChangeNotifyPath($00002000, $0005, DesktopLink, 0);
+  SHChangeNotifyNull($08000000, $1000, 0, 0);
+end;
 
 function HasCmdLineSwitch(const SwitchName: string): Boolean;
 var
@@ -180,6 +215,14 @@ function InitializeUninstall(): Boolean;
 begin
   StopRunningLivepaper();
   Result := True;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+  begin
+    RefreshShellIcons();
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

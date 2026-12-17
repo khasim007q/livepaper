@@ -67,7 +67,7 @@ fn tray_icon_size() -> u32 {
 /// The Livepaper icon at `size` px in `ink`; `paused` runs from 0 (play mark) to 1 (pause mark).
 fn make_icon(size: u32, ink: [u8; 3], paused: f32) -> windows::core::Result<HICON> {
     let n = size as i32;
-    let pixels = livepaper_core::icon::render(size, paused, &livepaper_core::icon::Style { ink, paper: None });
+    let pixels = livepaper_core::icon::render_tray_icon(size, paused, &livepaper_core::icon::Style { ink, paper: None });
     unsafe {
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {

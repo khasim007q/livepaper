@@ -187,17 +187,17 @@ const APP_GRID_32: [&str; 32] = [
     ".....#WWWWWWWWWWWWWSFFFFFF#.....",
     ".....#WWWWWWWWWWWWWWWWWWWW#.....",
     ".....#WWWWWWWWWWWWWWWWWWWW#.....",
-    ".....#WWWWWWW##WWWWWWWWWWW#.....",
-    ".....#WWWWWWW####WWWWWWWWW#.....",
+    ".....#WWWWWWW#WWWWWWWWWWWW#.....",
+    ".....#WWWWWWW###WWWWWWWWWW#.....",
+    ".....#WWWWWWW#####WWWWWWWW#.....",
     ".....#WWWWWWW######WWWWWWW#.....",
-    ".....#WWWWWWW########WWWWW#.....",
-    ".....#WWWWWWW##########WWW#.....",
-    ".....#WWWWWWW###########WW#.....",
-    ".....#WWWWWWW##########WWW#.....",
-    ".....#WWWWWWW########WWWWW#.....",
+    ".....#WWWWWWW#######WWWWWW#.....",
     ".....#WWWWWWW######WWWWWWW#.....",
-    ".....#WWWWWWW####WWWWWWWWW#.....",
-    ".....#WWWWWWW##WWWWWWWWWWW#.....",
+    ".....#WWWWWWW#####WWWWWWWW#.....",
+    ".....#WWWWWWW###WWWWWWWWWW#.....",
+    ".....#WWWWWWW#WWWWWWWWWWWW#.....",
+    ".....#WWWWWWWWWWWWWWWWWWWW#.....",
+    ".....#WWWWWWWWWWWWWWWWWWWW#.....",
     ".....#WWWWWWWWWWWWWWWWWWWW#.....",
     ".....#WWWWWWWWWWWWWWWWWWWW#.....",
     ".....#WWWWWWWWWWWWWWWWWWWW#.....",
@@ -218,11 +218,11 @@ const APP_GRID_16: [&str; 16] = [
     "..#WWWWWWW#FF#..",
     "..#WWWWWWW####..",
     "..#WWWWWWWSFF#..",
-    "..#WWWW#WWWWW#..",
-    "..#WWWW###WWW#..",
-    "..#WWWW#####W#..",
-    "..#WWWW###WWW#..",
-    "..#WWWW#WWWWW#..",
+    "..#WWW#WWWWWW#..",
+    "..#WWW###WWWW#..",
+    "..#WWW####WWW#..",
+    "..#WWW###WWWW#..",
+    "..#WWW#WWWWWW#..",
     "..##WWWWWWWW##..",
     "...##WWWWWW##...",
     "....########....",
@@ -262,6 +262,120 @@ pub fn render_app_icon(size: u32) -> Vec<u32> {
         }
     }
     out
+}
+
+/// Renders the matching stepped pixel-rounded paper tray icon at `size` × `size` pixels.
+/// Transparent interior with monochrome `ink` (white on dark taskbar, dark on light
+/// taskbar) and a centered play ↔ pause morph (`paused`: 0.0 = play, 1.0 = pause).
+pub fn render_tray_icon(size: u32, paused: f32, style: &Style) -> Vec<u32> {
+    if size == 0 {
+        return Vec::new();
+    }
+    let ink_px = 0xFF00_0000 | (style.ink[0] as u32) << 16 | (style.ink[1] as u32) << 8 | style.ink[2] as u32;
+    let use_16 = size < 28;
+    let grid: &[&str] = if use_16 { &APP_GRID_16 } else { &APP_GRID_32 };
+    let g = grid.len() as u32;
+
+    // 1. Draw stepped pixel-rounded paper outline + folded corner crease (without interior play fill).
+    // Play triangle lives inside rows 13..=21, cols 13..=19 (32px) or rows 7..=11, cols 6..=9 (16px).
+    let is_play_cell = |gx: u32, gy: u32| -> bool {
+        if use_16 { (7..=11).contains(&gy) && (6..=9).contains(&gx) } else { (13..=21).contains(&gy) && (13..=19).contains(&gx) }
+    };
+
+    let mut out = vec![0u32; (size * size) as usize];
+    for y in 0..size {
+        let gy = (y * g) / size;
+        let row = grid[gy as usize].as_bytes();
+        for x in 0..size {
+            let gx = (x * g) / size;
+            if row[gx as usize] == b'#' && !is_play_cell(gx, gy) {
+                out[(y * size + x) as usize] = ink_px;
+            }
+        }
+    }
+
+    // 2. Overlay centered play ↔ pause morph in the exact paper interior (rows 13..=21 in 32-unit space).
+    let scale = size as f32 / 32.0;
+    let e = ease(paused);
+    let play_glyph: [[P; 4]; 2] = [
+        [(12.5, 13.0), (16.0, 15.25), (16.0, 19.75), (12.5, 22.0)],
+        [(16.0, 15.25), (19.8, 17.5), (19.8, 17.5), (16.0, 19.75)],
+    ];
+    let pause_glyph: [[P; 4]; 2] = [
+        [(12.0, 13.0), (15.0, 13.0), (15.0, 22.0), (12.0, 22.0)],
+        [(17.0, 13.0), (20.0, 13.0), (20.0, 22.0), (17.0, 22.0)],
+    ];
+    let grid_snap = |v: f32| if size <= 32 { (v * scale).round() / scale } else { v };
+    let glyph: [[P; 4]; 2] = std::array::from_fn(|i| {
+        std::array::from_fn(|j| {
+            let (a, b) = (play_glyph[i][j], (grid_snap(pause_glyph[i][j].0), grid_snap(pause_glyph[i][j].1)));
+            (a.0 + (b.0 - a.0) * e, a.1 + (b.1 - a.1) * e)
+        })
+    });
+    for y in 0..size {
+        for x in 0..size {
+            let p = ((x as f32 + 0.5) / scale, (y as f32 + 0.5) / scale);
+            let d = convex_sd(p, &glyph[0]).min(convex_sd(p, &glyph[1]));
+            let cov = (0.5 - d * scale).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let idx = (y * size + x) as usize;
+                let existing_a = (out[idx] >> 24) as f32 / 255.0;
+                let a = (existing_a + cov * (1.0 - existing_a)).clamp(0.0, 1.0);
+                out[idx] = ((a * 255.0 + 0.5) as u32) << 24
+                    | (style.ink[0] as u32) << 16
+                    | (style.ink[1] as u32) << 8
+                    | style.ink[2] as u32;
+            }
+        }
+    }
+    out
+}
+
+/// Encodes a standard multi-size Windows `.ico` file containing `render_app_icon`
+/// across `[16, 20, 24, 32, 40, 48, 64, 256]` (used by the Inno Setup installer).
+pub fn encode_app_ico() -> Vec<u8> {
+    const SIZES: [u32; 8] = [16, 20, 24, 32, 40, 48, 64, 256];
+    let images: Vec<(u32, Vec<u8>)> = SIZES
+        .iter()
+        .map(|&s| {
+            let px = render_app_icon(s);
+            let mask_row = s.div_ceil(32) * 4;
+            let mut d = Vec::new();
+            d.extend(40u32.to_le_bytes());
+            d.extend((s as i32).to_le_bytes());
+            d.extend((s as i32 * 2).to_le_bytes());
+            d.extend(1u16.to_le_bytes());
+            d.extend(32u16.to_le_bytes());
+            d.extend(0u32.to_le_bytes());
+            d.extend((s * s * 4 + mask_row * s).to_le_bytes());
+            d.extend([0u8; 16]);
+            for y in (0..s).rev() {
+                for x in 0..s {
+                    d.extend(px[(y * s + x) as usize].to_le_bytes());
+                }
+            }
+            d.extend(vec![0u8; (mask_row * s) as usize]);
+            (s, d)
+        })
+        .collect();
+    let mut ico = Vec::new();
+    ico.extend(0u16.to_le_bytes()); // reserved
+    ico.extend(1u16.to_le_bytes()); // type = ICO
+    ico.extend((images.len() as u16).to_le_bytes());
+    let mut offset = 6u32 + 16 * images.len() as u32;
+    for (s, data) in &images {
+        let dim = if *s >= 256 { 0 } else { *s as u8 };
+        ico.extend([dim, dim, 0, 0]);
+        ico.extend(1u16.to_le_bytes());
+        ico.extend(32u16.to_le_bytes());
+        ico.extend((data.len() as u32).to_le_bytes());
+        ico.extend(offset.to_le_bytes());
+        offset += data.len() as u32;
+    }
+    for (_, data) in images {
+        ico.extend(data);
+    }
+    ico
 }
 
 #[cfg(test)]
@@ -422,11 +536,12 @@ mod tests {
         assert_eq!(at(12, 26), APP_PAPER, "clean cream lower paper");
         assert_eq!(at(21, 6), APP_FOLD, "folded corner fill");
 
-        // Bold centered dark-charcoal play triangle.
+        // Bold centered dark-charcoal play triangle (7x9, optically centered inside cols 6..=25).
         assert_eq!(at(13, 13), APP_INK, "play triangle top vertex");
-        assert_eq!(at(16, 18), APP_INK, "play triangle center");
-        assert_eq!(at(23, 18), APP_INK, "play triangle right tip");
-        assert_eq!(at(13, 23), APP_INK, "play triangle bottom vertex");
+        assert_eq!(at(15, 17), APP_INK, "play triangle center");
+        assert_eq!(at(19, 17), APP_INK, "play triangle right tip");
+        assert_eq!(at(20, 17), APP_PAPER, "clean paper right of tip");
+        assert_eq!(at(13, 21), APP_INK, "play triangle bottom vertex");
     }
 
     #[test]
@@ -439,5 +554,28 @@ mod tests {
             assert!(px.contains(&APP_PAPER), "size {size}: missing cream paper");
             assert!(px.contains(&APP_FOLD), "size {size}: missing folded corner");
         }
+    }
+
+    #[test]
+    fn tray_icon_matches_pixel_rounded_outline_and_morphs_play_to_pause() {
+        let play = render_tray_icon(32, 0.0, &LINE);
+        let pause = render_tray_icon(32, 1.0, &LINE);
+        assert_eq!(play.len(), 32 * 32);
+        // Transparent outside & inside open paper area.
+        assert_eq!(play[0] >> 24, 0);
+        assert_eq!(play[6 * 32 + 10] >> 24, 0, "open interior");
+        // Stepped rounded corner & border drawn in ink.
+        assert_eq!(play[2 * 32 + 7] >> 24, 255, "top edge");
+        assert_eq!(play[3 * 32 + 6] >> 24, 255, "stepped top-left corner");
+        // Play vs pause morph changes center gap pixel.
+        assert_eq!(play[17 * 32 + 16] >> 24, 255, "filled in play");
+        assert_eq!(pause[17 * 32 + 16] >> 24, 0, "gap between pause bars");
+    }
+
+    #[test]
+    fn encode_app_ico_produces_valid_multi_size_header() {
+        let ico = encode_app_ico();
+        assert_eq!(&ico[0..6], &[0, 0, 1, 0, 8, 0]); // ICO type 1, 8 entries
+        assert!(ico.len() > 260_000, "contains 256x256 32-bit image");
     }
 }

@@ -309,6 +309,10 @@ Useful switches:
 - Colours assume BT.709; 10-bit HEVC may fall back to CPU decoding.
 - The build decisions and known minor issues are listed in [docs/decisions-2026-12.md](docs/decisions-2026-12.md).
 
+## Disclaimer
+
+This project was designed, implemented, and tested with the help of AI coding assistants. While it is backed by an automated test suite, hardware-fallback checks, and sandboxed end-to-end verification, it is provided **as-is** with no warranty under the [MIT License](LICENSE).
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
