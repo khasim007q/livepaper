@@ -1,0 +1,206 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version override (defaults to Cargo.toml workspace version)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Package Windows x64
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Resolve and verify release version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $inSection = $false
+          $cargoVersion = $null
+          foreach ($line in (Get-Content -LiteralPath Cargo.toml)) {
+            if ($line -match '^\s*\[([^\]]+)\]\s*$') {
+              $inSection = ($Matches[1].Trim() -eq 'workspace.package')
+              continue
+            }
+            if ($inSection -and $line -match '^\s*version\s*=\s*"([^"]+)"') {
+              $cargoVersion = $Matches[1].Trim()
+              break
+            }
+          }
+          if (-not $cargoVersion) {
+            throw 'Could not parse [workspace.package] version from Cargo.toml.'
+          }
+
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $tagVersion = $env:GITHUB_REF -replace '^refs/tags/v', ''
+            if ($tagVersion -notmatch '^\d+\.\d+\.\d+$') {
+              throw "Invalid release tag version '$tagVersion'. Expected semantic version X.Y.Z (e.g., v0.2.0)."
+            }
+            if ($tagVersion -ne $cargoVersion) {
+              throw "Tag version ($tagVersion) does not match Cargo.toml workspace version ($cargoVersion)."
+            }
+            $releaseVersion = $tagVersion
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+            $releaseVersion = $env:INPUT_VERSION.Trim() -replace '^v', ''
+          } else {
+            $releaseVersion = $cargoVersion
+          }
+
+          if (-not ($releaseVersion -match '^\d+\.\d+\.\d+$')) {
+            throw "Invalid release version '$releaseVersion'. Expected semantic version X.Y.Z (e.g., 0.2.0)."
+          }
+
+          Write-Host "Resolved release version: $releaseVersion (Cargo.toml: $cargoVersion)"
+          "version=$releaseVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Run workspace test suite
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build release binaries
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --workspace --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Audit PE imports for static CRT portability
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\scripts\check-pe-imports.ps1 -Path target\release\livepaper.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\scripts\check-pe-imports.ps1 -Path target\release\livepaper-analyze.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run sandboxed Windows E2E smoke and adversarial tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\scripts\e2e-windows.ps1 -ExePath target\release\livepaper.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Inno Setup installer
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $isccCandidates = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          )
+          $iscc = $isccCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $iscc) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) {
+            Write-Host 'Inno Setup not preinstalled; installing via Chocolatey...'
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $iscc = $isccCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+            if (-not $iscc) {
+              $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+              if ($cmd) { $iscc = $cmd.Source }
+            }
+          }
+          if (-not $iscc) {
+            throw 'ISCC.exe (Inno Setup 6) not found after installation.'
+          }
+
+          Write-Host "Using Inno Setup compiler: $iscc"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          & $iscc "/DMyAppVersion=$env:RELEASE_VERSION" 'installer\livepaper.iss'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $setupExe = "dist\Livepaper-Setup-$env:RELEASE_VERSION.exe"
+          if (-not (Test-Path -LiteralPath $setupExe -PathType Leaf)) {
+            throw "Expected installer not produced: $setupExe"
+          }
+
+      - name: Package portable zip
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageDir = 'dist\portable-stage'
+          if (Test-Path -LiteralPath $stageDir) {
+            Remove-Item -LiteralPath $stageDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item -LiteralPath 'target\release\livepaper.exe' -Destination $stageDir
+          Copy-Item -LiteralPath 'target\release\livepaper-analyze.exe' -Destination $stageDir
+          Copy-Item -LiteralPath 'LICENSE' -Destination $stageDir
+
+          $zipPath = "dist\Livepaper-$env:RELEASE_VERSION-windows-x64.zip"
+          if (Test-Path -LiteralPath $zipPath) {
+            Remove-Item -LiteralPath $zipPath -Force
+          }
+          Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
+          Remove-Item -LiteralPath $stageDir -Recurse -Force
+
+      - name: Generate SHA256SUMS.txt
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $artifacts = @(
+            "Livepaper-Setup-$env:RELEASE_VERSION.exe",
+            "Livepaper-$env:RELEASE_VERSION-windows-x64.zip"
+          )
+          $lines = foreach ($name in $artifacts) {
+            $filePath = Join-Path 'dist' $name
+            if (-not (Test-Path -LiteralPath $filePath -PathType Leaf)) {
+              throw "Missing release artifact: $filePath"
+            }
+            $hash = (Get-FileHash -LiteralPath $filePath -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          $content = ($lines -join "`n") + "`n"
+          $distAbs = (Resolve-Path -LiteralPath 'dist').Path
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path $distAbs 'SHA256SUMS.txt'), $content, $utf8NoBom)
+
+          Write-Host 'Generated dist/SHA256SUMS.txt:'
+          Get-Content -LiteralPath 'dist\SHA256SUMS.txt'
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: livepaper-${{ steps.version.outputs.version }}-windows-x64
+          path: |
+            dist/Livepaper-Setup-${{ steps.version.outputs.version }}.exe
+            dist/Livepaper-${{ steps.version.outputs.version }}-windows-x64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Livepaper v${{ steps.version.outputs.version }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/Livepaper-Setup-${{ steps.version.outputs.version }}.exe
+            dist/Livepaper-${{ steps.version.outputs.version }}-windows-x64.zip
+            dist/SHA256SUMS.txt

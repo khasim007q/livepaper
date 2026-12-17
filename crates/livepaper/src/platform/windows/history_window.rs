@@ -1,9 +1,13 @@
-//! The Previous wallpapers window: past wallpapers as looping preview tiles or as a list.
+//! The main Livepaper Manager window: monitor controls, looping wallpaper previews/list,
+//! and native Win32 Settings (autostart, auto-updates, telemetry, hardware info, quit).
 
 use super::preview::{self, PREVIEW_H, PREVIEW_W};
+use crate::ui_model::{MonitorStatus, MonitorView, monitor_label};
+use livepaper_core::config::FitMode;
 use livepaper_core::geometry::Rect;
 use livepaper_core::history::HistoryView;
-use std::cell::RefCell;
+use livepaper_core::telemetry::RecordMode;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use windows::Win32::Foundation::*;
@@ -19,14 +23,21 @@ use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindow
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, w};
 
-/// Which monitors a pick goes to.
+/// Which monitors a pick or control action applies to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     Monitor(u32),
     All,
 }
 
-/// One row or tile.
+/// Active tab inside the Manager window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowTab {
+    Wallpapers,
+    Settings,
+}
+
+/// One row or tile in the Wallpapers tab.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ItemView {
     pub file: PathBuf,
@@ -38,7 +49,25 @@ pub struct ItemView {
     pub preview: Option<PathBuf>,
 }
 
-/// What the user did in the window.
+/// Complete state displayed by the Livepaper Manager window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ManagerSnapshot {
+    pub monitors: Vec<MonitorView>,
+    pub target: Target,
+    pub items: Vec<ItemView>,
+    pub view: HistoryView,
+    pub paused: bool,
+    pub autostart: bool,
+    pub auto_update: bool,
+    pub recording: Option<RecordMode>,
+    pub status_text: String,
+    pub update_status_text: String,
+    pub update_checking: bool,
+    pub update_ready_version: Option<String>,
+    pub hw_summary: String,
+}
+
+/// What the user did in the Manager window.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WindowEvent {
     Pick(PathBuf),
@@ -46,6 +75,18 @@ pub enum WindowEvent {
     Remove(PathBuf),
     ShowInFolder(PathBuf),
     ViewChanged(HistoryView),
+    SelectTarget(Target),
+    SetFit(FitMode),
+    Clear,
+    TogglePause,
+    ToggleAutostart(bool),
+    ToggleAutoUpdate(bool),
+    CheckForUpdates,
+    ApplyUpdate,
+    StartRecording(RecordMode),
+    StopRecording,
+    OpenTelemetryFolder,
+    Quit,
     Closed,
 }
 
@@ -55,9 +96,38 @@ pub const ID_CHOOSE: i32 = 103;
 pub const ID_LISTVIEW: i32 = 104;
 pub const ID_EMPTY: i32 = 105;
 
+pub const ID_MONITOR_COMBO: i32 = 106;
+pub const ID_FIT_FILL: i32 = 107;
+pub const ID_FIT_FIT: i32 = 108;
+pub const ID_CLEAR: i32 = 109;
+pub const ID_PAUSE: i32 = 110;
+pub const ID_TAB_WALLPAPERS: i32 = 111;
+pub const ID_TAB_SETTINGS: i32 = 112;
+pub const ID_STATUS_TEXT: i32 = 113;
+
+pub const ID_BANNER_TEXT: i32 = 114;
+pub const ID_BANNER_APPLY: i32 = 115;
+
+pub const ID_CHK_AUTOSTART: i32 = 116;
+pub const ID_CHK_AUTOUPDATE: i32 = 117;
+pub const ID_UPDATE_STATUS: i32 = 118;
+pub const ID_BTN_CHECK_UPDATE: i32 = 119;
+pub const ID_BTN_APPLY_UPDATE: i32 = 120;
+pub const ID_TELEM_COMBO: i32 = 121;
+pub const ID_BTN_TELEM_TOGGLE: i32 = 122;
+pub const ID_BTN_TELEM_FOLDER: i32 = 123;
+pub const ID_HW_INFO: i32 = 124;
+pub const ID_TRAY_HINT: i32 = 125;
+pub const ID_BTN_QUIT: i32 = 126;
+
 const CLASS: PCWSTR = w!("Livepaper.History");
 /// SS_CENTER | SS_CENTERIMAGE: one line, centred both ways.
 const SS_CENTER_CENTERIMAGE: u32 = 0x0001 | 0x0200;
+/// SS_LEFT | SS_NOPREFIX | SS_CENTERIMAGE | SS_ENDELLIPSIS.
+const SS_SINGLELINE_ELLIPSIS: u32 = 0x0080 | 0x0200 | 0x4000;
+/// SS_LEFT | SS_NOPREFIX: multi-line static text.
+const SS_LEFT_NOPREFIX: u32 = 0x0080;
+
 const SMALL_W: i32 = 48;
 const SMALL_H: i32 = 27;
 const CMD_REMOVE: usize = 1;
@@ -69,15 +139,101 @@ const ANIM_TIMER: usize = 1;
 const WM_QUEUED_EVENTS: u32 = WM_APP + 1;
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-struct State {
-    hwnd: HWND,
+#[derive(Clone, Copy)]
+struct Controls {
+    banner_text: HWND,
+    banner_apply: HWND,
+
+    monitor_combo: HWND,
+    fit_fill: HWND,
+    fit_fit: HWND,
+    clear: HWND,
+    pause: HWND,
+    tab_wallpapers: HWND,
+    tab_settings: HWND,
+
+    previews: HWND,
+    list_btn: HWND,
+    status_text: HWND,
+    choose: HWND,
     list: HWND,
     empty: HWND,
-    /// Previews, List, Choose another file…
-    buttons: [HWND; 3],
-    target: Target,
-    items: Vec<ItemView>,
-    view: HistoryView,
+
+    chk_autostart: HWND,
+    chk_autoupdate: HWND,
+    update_status: HWND,
+    btn_check_update: HWND,
+    btn_apply_update: HWND,
+    telem_combo: HWND,
+    btn_telem_toggle: HWND,
+    btn_telem_folder: HWND,
+    hw_info: HWND,
+    tray_hint: HWND,
+    btn_quit: HWND,
+}
+
+impl Controls {
+    fn all(&self) -> [HWND; 26] {
+        [
+            self.banner_text,
+            self.banner_apply,
+            self.monitor_combo,
+            self.fit_fill,
+            self.fit_fit,
+            self.clear,
+            self.pause,
+            self.tab_wallpapers,
+            self.tab_settings,
+            self.previews,
+            self.list_btn,
+            self.status_text,
+            self.choose,
+            self.list,
+            self.empty,
+            self.chk_autostart,
+            self.chk_autoupdate,
+            self.update_status,
+            self.btn_check_update,
+            self.btn_apply_update,
+            self.telem_combo,
+            self.btn_telem_toggle,
+            self.btn_telem_folder,
+            self.hw_info,
+            self.tray_hint,
+            self.btn_quit,
+        ]
+    }
+
+    fn push_buttons(&self) -> [HWND; 15] {
+        [
+            self.banner_apply,
+            self.fit_fill,
+            self.fit_fit,
+            self.clear,
+            self.pause,
+            self.tab_wallpapers,
+            self.tab_settings,
+            self.previews,
+            self.list_btn,
+            self.choose,
+            self.btn_check_update,
+            self.btn_apply_update,
+            self.btn_telem_toggle,
+            self.btn_telem_folder,
+            self.btn_quit,
+        ]
+    }
+}
+
+struct State {
+    hwnd: HWND,
+    c: Controls,
+    tab: WindowTab,
+    snap: ManagerSnapshot,
+    combo_targets: Vec<Target>,
+    combo_labels: Vec<String>,
+    telem_modes: Vec<RecordMode>,
+    telem_labels: Vec<String>,
     on_event: Rc<dyn Fn(WindowEvent)>,
     /// The current view's image list (big tiles in Previews, small stills in List).
     images: Option<HIMAGELIST>,
@@ -94,6 +250,25 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    /// Suppresses spurious control notifications while programmatically syncing UI state.
+    static UPDATING_CONTROLS: Cell<bool> = const { Cell::new(false) };
+}
+
+struct UpdatingGuard {
+    prev: bool,
+}
+
+impl UpdatingGuard {
+    fn enter() -> Self {
+        let prev = UPDATING_CONTROLS.with(|u| u.replace(true));
+        Self { prev }
+    }
+}
+
+impl Drop for UpdatingGuard {
+    fn drop(&mut self) {
+        UPDATING_CONTROLS.with(|u| u.set(self.prev));
+    }
 }
 
 /// Runs `f` on the state. None if the window is closed, or the state is already borrowed
@@ -122,13 +297,6 @@ fn post(event: WindowEvent) {
 fn emit(event: WindowEvent) {
     if let Some(cb) = with_state(|s| s.on_event.clone()) {
         cb(event);
-    }
-}
-
-pub fn title(target: &Target) -> String {
-    match target {
-        Target::Monitor(n) => format!("Livepaper — Previous wallpapers for Monitor {n}"),
-        Target::All => "Livepaper — Previous wallpapers for all monitors".to_owned(),
     }
 }
 
@@ -168,32 +336,79 @@ fn day_number((y, m, d): (i64, u32, u32)) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Opens the window, or retargets, refreshes and raises it if it is already open.
+/// Opens the Manager window, or refreshes and raises it if it is already open.
 /// Call from outside any app-state borrow: creating the window sends messages.
-pub fn open(target: Target, work: Rect, items: Vec<ItemView>, view: HistoryView, on_event: Box<dyn Fn(WindowEvent)>) -> windows::core::Result<()> {
+/// When `force_wallpapers_tab` is true (e.g. tray Monitor › Choose wallpaper…), switches
+/// back to the Wallpapers tab even if the same monitor target was already selected.
+pub fn open(
+    work: Rect,
+    snap: ManagerSnapshot,
+    force_wallpapers_tab: bool,
+    on_event: Box<dyn Fn(WindowEvent)>,
+) -> windows::core::Result<()> {
     if let Some(h) = hwnd() {
         let cb: Rc<dyn Fn(WindowEvent)> = Rc::from(on_event);
         let keep = current_selection();
-        with_state(|s| {
-            s.target = target.clone();
+        let Some((items_changed, view_changed, banner_changed, tab_changed, new_view)) = with_state(|s| {
+            let items_changed = s.snap.items != snap.items;
+            let view_changed = s.snap.view != snap.view;
+            let banner_changed = s.snap.update_ready_version.is_some() != snap.update_ready_version.is_some();
+            let target_changed = s.snap.target != snap.target;
             s.on_event = cb;
-            s.items = items;
-        });
-        unsafe {
-            let _ = SetWindowTextW(h, &HSTRING::from(title(&target)));
+            s.snap = snap;
+            let tab_changed = if force_wallpapers_tab || target_changed {
+                let prev = s.tab;
+                s.tab = WindowTab::Wallpapers;
+                prev != s.tab
+            } else {
+                false
+            };
+            (items_changed, view_changed, banner_changed, tab_changed, s.snap.view)
+        }) else {
+            return Ok(());
+        };
+        sync_controls();
+        if banner_changed || tab_changed {
+            layout();
         }
-        apply_view(view, keep);
+        if view_changed {
+            apply_view(new_view, keep);
+        } else if items_changed {
+            refresh(keep);
+        } else {
+            sync_tab_visibility();
+            sync_animation();
+        }
         raise(h);
         return Ok(());
     }
-    create(target, work, items, view, on_event)
+    create(work, snap, on_event)
 }
 
-/// Shows a new list of items. Does nothing if the window is closed.
-pub fn update(items: Vec<ItemView>) {
+/// Updates the Manager window with a new snapshot without resetting the active tab or
+/// rebuilding the ListView image list if `items` and `view` have not changed.
+pub fn update(snap: ManagerSnapshot) {
     let keep = current_selection();
-    if with_state(|s| s.items = items).is_some() {
+    let Some((items_changed, view_changed, banner_changed, new_view)) = with_state(|s| {
+        let items_changed = s.snap.items != snap.items;
+        let view_changed = s.snap.view != snap.view;
+        let banner_changed = s.snap.update_ready_version.is_some() != snap.update_ready_version.is_some();
+        s.snap = snap;
+        (items_changed, view_changed, banner_changed, s.snap.view)
+    }) else {
+        return;
+    };
+    sync_controls();
+    if banner_changed {
+        layout();
+    }
+    if view_changed {
+        apply_view(new_view, keep);
+    } else if items_changed {
         refresh(keep);
+    } else {
+        sync_tab_visibility();
+        sync_animation();
     }
 }
 
@@ -210,7 +425,7 @@ pub fn is_open() -> bool {
 }
 
 pub fn target() -> Option<Target> {
-    STATE.with(|s| s.try_borrow().ok()?.as_ref().map(|s| s.target.clone()))
+    STATE.with(|s| s.try_borrow().ok()?.as_ref().map(|s| s.snap.target.clone()))
 }
 
 /// The window, as the owner for the file picker.
@@ -241,7 +456,7 @@ fn open_readers() -> usize {
 
 /// The selected item's file.
 fn current_selection() -> Option<PathBuf> {
-    with_state(|s| s.list).and_then(selected_index).and_then(item_file)
+    with_state(|s| s.c.list).and_then(selected_index).and_then(item_file)
 }
 
 /// One tile's preview while the tiles move.
@@ -270,10 +485,15 @@ impl Drop for Anim {
     }
 }
 
-/// Starts or stops the tile animation. It runs only in Previews view, while the window
-/// isn't minimized, and when some item has a preview.
+/// Starts or stops the tile animation. It runs only on the Wallpapers tab, in Previews view,
+/// while the window isn't minimized, and when some item has a preview.
 fn sync_animation() {
-    let Some((hwnd, wanted, running, n)) = with_state(|s| (s.hwnd, s.view == HistoryView::Previews && s.items.iter().any(|i| i.preview.is_some()), s.anim.is_some(), s.items.len())) else {
+    let Some((hwnd, wanted, running, n)) = with_state(|s| {
+        let wanted = s.tab == WindowTab::Wallpapers
+            && s.snap.view == HistoryView::Previews
+            && s.snap.items.iter().any(|i| i.preview.is_some());
+        (s.hwnd, wanted, s.anim.is_some(), s.snap.items.len())
+    }) else {
         return;
     };
     let wanted = wanted && unsafe { !IsIconic(hwnd).as_bool() };
@@ -307,7 +527,7 @@ fn stop_animation() {
 
 /// Shows the next frame of each tile in view. Tiles scrolled out of view close their previews.
 fn tick() {
-    let Some((list, n)) = with_state(|s| (s.list, s.items.len())) else {
+    let Some((list, n)) = with_state(|s| (s.c.list, s.snap.items.len())) else {
         return;
     };
     let mut client = RECT::default();
@@ -326,7 +546,7 @@ fn tick() {
         };
         let px = unsafe { std::slice::from_raw_parts_mut(anim.pixels, (PREVIEW_W * PREVIEW_H * 4) as usize) };
         let mut changed = Vec::new();
-        for (i, item) in s.items.iter().enumerate() {
+        for (i, item) in s.snap.items.iter().enumerate() {
             let slot = &mut anim.readers[i];
             if !in_view[i] {
                 if matches!(slot, Slot::Open(_)) {
@@ -375,6 +595,22 @@ fn scale(v: i32, dpi: u32) -> i32 {
     v * dpi as i32 / 96
 }
 
+fn set_text(h: HWND, text: &str) {
+    unsafe {
+        let _ = SetWindowTextW(h, &HSTRING::from(text));
+    }
+}
+
+fn show(h: HWND, visible: bool) {
+    unsafe {
+        let _ = ShowWindow(h, if visible { SW_SHOW } else { SW_HIDE });
+    }
+}
+
+fn set_checked(h: HWND, checked: bool) {
+    send(h, BM_SETCHECK, if checked { BST_CHECKED.0 } else { BST_UNCHECKED.0 } as usize, 0);
+}
+
 /// The system's app theme (Settings › Personalization › Colors › app mode).
 fn apps_use_dark_theme() -> bool {
     let mut v: u32 = 1;
@@ -393,7 +629,7 @@ fn apps_use_dark_theme() -> bool {
     r.is_ok() && v == 0
 }
 
-fn create(target: Target, work: Rect, items: Vec<ItemView>, view: HistoryView, on_event: Box<dyn Fn(WindowEvent)>) -> windows::core::Result<()> {
+fn create(work: Rect, snap: ManagerSnapshot, on_event: Box<dyn Fn(WindowEvent)>) -> windows::core::Result<()> {
     unsafe {
         let icc = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES };
         let _ = InitCommonControlsEx(&icc);
@@ -413,12 +649,13 @@ fn create(target: Target, work: Rect, items: Vec<ItemView>, view: HistoryView, o
         let center = POINT { x: (work.left + work.right) / 2, y: (work.top + work.bottom) / 2 };
         let (mut dpi, mut dpi_y) = (96u32, 96u32);
         let _ = GetDpiForMonitor(MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
-        let w = scale(760, dpi).min(work.right - work.left);
-        let h = scale(560, dpi).min(work.bottom - work.top);
+        let dpi = dpi.max(96);
+        let w = scale(860, dpi).min(work.right - work.left);
+        let h = scale(640, dpi).min(work.bottom - work.top);
         let hwnd = CreateWindowExW(
             WS_EX_CONTROLPARENT,
             CLASS,
-            &HSTRING::from(title(&target)),
+            w!("Livepaper"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             work.left + (work.right - work.left - w) / 2,
             work.top + (work.bottom - work.top - h) / 2,
@@ -429,43 +666,115 @@ fn create(target: Target, work: Rect, items: Vec<ItemView>, view: HistoryView, o
             Some(instance),
             None,
         )?;
-        let made = (|| -> windows::core::Result<(HWND, HWND, [HWND; 3])> {
+        let made = (|| -> windows::core::Result<Controls> {
             let child = |class: PCWSTR, text: &str, style: WINDOW_STYLE, id: i32| {
                 CreateWindowExW(WINDOW_EX_STYLE(0), class, &HSTRING::from(text), WS_CHILD | style, 0, 0, 0, 0, Some(hwnd), Some(HMENU(id as _)), Some(instance), None)
             };
-            let push_radio = WINDOW_STYLE((BS_AUTORADIOBUTTON | BS_PUSHLIKE) as u32) | WS_VISIBLE;
-            let previews = child(w!("BUTTON"), "Previews", push_radio | WS_TABSTOP | WS_GROUP, ID_PREVIEWS)?;
-            let list_btn = child(w!("BUTTON"), "List", push_radio, ID_LIST)?;
-            let choose = child(w!("BUTTON"), "Choose another file…", WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_VISIBLE | WS_TABSTOP | WS_GROUP, ID_CHOOSE)?;
+            let push_btn = WINDOW_STYLE(BS_PUSHBUTTON as u32);
+            let push_radio = WINDOW_STYLE((BS_AUTORADIOBUTTON | BS_PUSHLIKE) as u32);
+            let checkbox = WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP;
+            let combo = WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP;
+
+            // Update banner (hidden until update_ready_version is Some)
+            let banner_text = child(w!("STATIC"), "", WINDOW_STYLE(SS_SINGLELINE_ELLIPSIS), ID_BANNER_TEXT)?;
+            let banner_apply = child(w!("BUTTON"), "Restart to update", push_btn | WS_TABSTOP | WS_GROUP, ID_BANNER_APPLY)?;
+
+            // Top control bar
+            let monitor_combo = child(w!("COMBOBOX"), "", combo | WS_VISIBLE | WS_GROUP, ID_MONITOR_COMBO)?;
+            let fit_fill = child(w!("BUTTON"), "Fill", push_radio | WS_VISIBLE | WS_TABSTOP | WS_GROUP, ID_FIT_FILL)?;
+            let fit_fit = child(w!("BUTTON"), "Fit", push_radio | WS_VISIBLE, ID_FIT_FIT)?;
+            let clear = child(w!("BUTTON"), "Clear", push_btn | WS_VISIBLE | WS_TABSTOP | WS_GROUP, ID_CLEAR)?;
+            let pause = child(w!("BUTTON"), "Pause", push_btn | WS_VISIBLE | WS_TABSTOP, ID_PAUSE)?;
+            let tab_wallpapers = child(w!("BUTTON"), "Wallpapers", push_radio | WS_VISIBLE | WS_TABSTOP | WS_GROUP, ID_TAB_WALLPAPERS)?;
+            let tab_settings = child(w!("BUTTON"), "Settings", push_radio | WS_VISIBLE, ID_TAB_SETTINGS)?;
+
+            // Wallpapers tab
+            let previews = child(w!("BUTTON"), "Previews", push_radio | WS_VISIBLE | WS_TABSTOP | WS_GROUP, ID_PREVIEWS)?;
+            let list_btn = child(w!("BUTTON"), "List", push_radio | WS_VISIBLE, ID_LIST)?;
+            let status_text = child(w!("STATIC"), "", WINDOW_STYLE(SS_SINGLELINE_ELLIPSIS) | WS_VISIBLE | WS_GROUP, ID_STATUS_TEXT)?;
+            let choose = child(w!("BUTTON"), "Choose another file…", push_btn | WS_VISIBLE | WS_TABSTOP | WS_GROUP, ID_CHOOSE)?;
             let lv_style = WINDOW_STYLE(LVS_SHOWSELALWAYS | LVS_SINGLESEL | LVS_SHAREIMAGELISTS | LVS_AUTOARRANGE);
-            let list = child(WC_LISTVIEW, "Previous wallpapers", lv_style | WS_VISIBLE | WS_TABSTOP | WS_GROUP, ID_LISTVIEW)?;
-            let empty = child(w!("STATIC"), "No previous wallpapers yet", WINDOW_STYLE(SS_CENTER_CENTERIMAGE), ID_EMPTY)?;
-            Ok((list, empty, [previews, list_btn, choose]))
+            let list = child(WC_LISTVIEW, "Wallpapers", lv_style | WS_VISIBLE | WS_TABSTOP | WS_GROUP, ID_LISTVIEW)?;
+            let empty = child(
+                w!("STATIC"),
+                "No wallpapers yet — click Choose another file… to pick a video or GIF",
+                WINDOW_STYLE(SS_CENTER_CENTERIMAGE),
+                ID_EMPTY,
+            )?;
+
+            // Settings tab (initially hidden)
+            let chk_autostart = child(w!("BUTTON"), "Start with Windows (minimized to tray)", checkbox | WS_GROUP, ID_CHK_AUTOSTART)?;
+            let chk_autoupdate = child(w!("BUTTON"), "Automatically download updates in the background", checkbox, ID_CHK_AUTOUPDATE)?;
+            let update_status = child(w!("STATIC"), "", WINDOW_STYLE(SS_SINGLELINE_ELLIPSIS), ID_UPDATE_STATUS)?;
+            let btn_check_update = child(w!("BUTTON"), "Check for updates", push_btn | WS_TABSTOP | WS_GROUP, ID_BTN_CHECK_UPDATE)?;
+            let btn_apply_update = child(w!("BUTTON"), "Restart to update", push_btn | WS_TABSTOP, ID_BTN_APPLY_UPDATE)?;
+            let telem_combo = child(w!("COMBOBOX"), "", combo | WS_GROUP, ID_TELEM_COMBO)?;
+            let btn_telem_toggle = child(w!("BUTTON"), "Record telemetry", push_btn | WS_TABSTOP, ID_BTN_TELEM_TOGGLE)?;
+            let btn_telem_folder = child(w!("BUTTON"), "Open telemetry folder", push_btn | WS_TABSTOP, ID_BTN_TELEM_FOLDER)?;
+            let hw_info = child(w!("STATIC"), "", WINDOW_STYLE(SS_LEFT_NOPREFIX), ID_HW_INFO)?;
+            let tray_hint = child(
+                w!("STATIC"),
+                "Closing this window keeps Livepaper running in the system tray.",
+                WINDOW_STYLE(SS_SINGLELINE_ELLIPSIS),
+                ID_TRAY_HINT,
+            )?;
+            let btn_quit = child(w!("BUTTON"), "Quit Livepaper", push_btn | WS_TABSTOP | WS_GROUP, ID_BTN_QUIT)?;
+
+            Ok(Controls {
+                banner_text,
+                banner_apply,
+                monitor_combo,
+                fit_fill,
+                fit_fit,
+                clear,
+                pause,
+                tab_wallpapers,
+                tab_settings,
+                previews,
+                list_btn,
+                status_text,
+                choose,
+                list,
+                empty,
+                chk_autostart,
+                chk_autoupdate,
+                update_status,
+                btn_check_update,
+                btn_apply_update,
+                telem_combo,
+                btn_telem_toggle,
+                btn_telem_folder,
+                hw_info,
+                tray_hint,
+                btn_quit,
+            })
         })();
-        let (list, empty, buttons) = match made {
-            Ok(m) => m,
+        let c = match made {
+            Ok(c) => c,
             Err(e) => {
                 let _ = DestroyWindow(hwnd);
                 return Err(e);
             }
         };
-        let _ = SetWindowSubclass(list, Some(list_proc), 1, 0);
-        send(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT) as isize);
+        let _ = SetWindowSubclass(c.list, Some(list_proc), 1, 0);
+        send(c.list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT) as isize);
         for (i, name) in ["Name", "Type", "Size", "Last used"].iter().enumerate() {
             let mut text = wide(name);
             let col = LVCOLUMNW { mask: LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM, cx: 100, pszText: PWSTR(text.as_mut_ptr()), iSubItem: i as i32, ..Default::default() };
-            send(list, LVM_INSERTCOLUMNW, i, &col as *const _ as isize);
+            send(c.list, LVM_INSERTCOLUMNW, i, &col as *const _ as isize);
         }
+        let view = snap.view;
         let dark = apps_use_dark_theme();
         STATE.with(|s| {
             *s.borrow_mut() = Some(State {
                 hwnd,
-                list,
-                empty,
-                buttons,
-                target,
-                items,
-                view,
+                c,
+                tab: WindowTab::Wallpapers,
+                snap,
+                combo_targets: Vec::new(),
+                combo_labels: Vec::new(),
+                telem_modes: Vec::new(),
+                telem_labels: Vec::new(),
                 on_event: Rc::from(on_event),
                 images: None,
                 font: HFONT::default(),
@@ -477,6 +786,7 @@ fn create(target: Target, work: Rect, items: Vec<ItemView>, view: HistoryView, o
             })
         });
         apply_theme();
+        sync_controls();
         apply_metrics();
         apply_view(view, None);
         if !cfg!(test) {
@@ -500,31 +810,35 @@ fn raise(h: HWND) {
     }
 }
 
-/// Focus to the list, or to the Choose button when the list is empty.
+/// Focus to the list (or Choose when empty) on Wallpapers tab, or autostart checkbox on Settings tab.
 fn focus_default() {
-    let Some((list, choose, empty)) = with_state(|s| (s.list, s.buttons[2], s.items.is_empty())) else {
+    let Some((tab, list, choose, chk, empty)) = with_state(|s| (s.tab, s.c.list, s.c.choose, s.c.chk_autostart, s.snap.items.is_empty())) else {
         return;
     };
+    let target = match tab {
+        WindowTab::Wallpapers => if empty { choose } else { list },
+        WindowTab::Settings => chk,
+    };
     unsafe {
-        let _ = SetFocus(Some(if empty { choose } else { list }));
+        let _ = SetFocus(Some(target));
     }
 }
 
 /// Font, icon spacing and column widths for the window's current DPI.
 fn apply_metrics() {
-    let Some((hwnd, list, empty, buttons, old)) = with_state(|s| (s.hwnd, s.list, s.empty, s.buttons, s.font)) else {
+    let Some((hwnd, c, old)) = with_state(|s| (s.hwnd, s.c, s.font)) else {
         return;
     };
     unsafe {
-        let dpi = GetDpiForWindow(hwnd);
+        let dpi = GetDpiForWindow(hwnd).max(96);
         let mut ncm = NONCLIENTMETRICSW { cbSize: size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
         let font = if SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, ncm.cbSize, Some(&mut ncm as *mut _ as _), 0, dpi).is_ok() {
             CreateFontIndirectW(&ncm.lfMessageFont)
         } else {
             HFONT::default()
         };
-        for h in buttons.iter().chain([&list, &empty]) {
-            send(*h, WM_SETFONT, font.0 as usize, 1);
+        for h in c.all() {
+            send(h, WM_SETFONT, font.0 as usize, 1);
         }
         with_state(|s| s.font = font);
         if !old.is_invalid() {
@@ -532,8 +846,8 @@ fn apply_metrics() {
         }
         let cx = PREVIEW_W as i32 + scale(20, dpi);
         let cy = PREVIEW_H as i32 + scale(44, dpi);
-        send(list, LVM_SETICONSPACING, 0, ((cy as isize) << 16) | (cx as isize & 0xFFFF));
-        size_columns(list, dpi);
+        send(c.list, LVM_SETICONSPACING, 0, ((cy as isize) << 16) | (cx as isize & 0xFFFF));
+        size_columns(c.list, dpi);
     }
     layout();
 }
@@ -549,9 +863,9 @@ fn size_columns(list: HWND, dpi: u32) {
 /// Light or dark, following the system app theme.
 fn apply_theme() {
     let dark = apps_use_dark_theme();
-    let Some((hwnd, list, buttons, old)) = with_state(|s| {
+    let Some((hwnd, c, old)) = with_state(|s| {
         s.dark = dark;
-        (s.hwnd, s.list, s.buttons, s.background)
+        (s.hwnd, s.c, s.background)
     }) else {
         return;
     };
@@ -565,71 +879,434 @@ fn apply_theme() {
         let on = BOOL::from(dark);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as _, size_of::<BOOL>() as u32);
         let theme = if dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
-        let _ = SetWindowTheme(list, theme, PCWSTR::null());
-        for b in buttons {
+        let combo_theme = if dark { w!("DarkMode_CFD") } else { w!("Explorer") };
+        let _ = SetWindowTheme(c.list, theme, PCWSTR::null());
+        for b in c.push_buttons() {
             let _ = SetWindowTheme(b, theme, PCWSTR::null());
         }
-        let header = HWND(send(list, LVM_GETHEADER, 0, 0) as _);
+        for cb in [c.monitor_combo, c.telem_combo] {
+            let _ = SetWindowTheme(cb, combo_theme, PCWSTR::null());
+        }
+        // In dark mode, clearing the checkbox visual theme lets WM_CTLCOLORSTATIC paint white label text.
+        for chk in [c.chk_autostart, c.chk_autoupdate] {
+            if dark {
+                let _ = SetWindowTheme(chk, w!(""), w!(""));
+            } else {
+                let _ = SetWindowTheme(chk, w!("Explorer"), PCWSTR::null());
+            }
+        }
+        let header = HWND(send(c.list, LVM_GETHEADER, 0, 0) as _);
         let _ = SetWindowTheme(header, if dark { w!("DarkMode_ItemsView") } else { w!("ItemsView") }, PCWSTR::null());
-        send(list, LVM_SETBKCOLOR, 0, bg.0 as isize);
-        send(list, LVM_SETTEXTBKCOLOR, 0, bg.0 as isize);
-        send(list, LVM_SETTEXTCOLOR, 0, fg.0 as isize);
+        send(c.list, LVM_SETBKCOLOR, 0, bg.0 as isize);
+        send(c.list, LVM_SETTEXTBKCOLOR, 0, bg.0 as isize);
+        send(c.list, LVM_SETTEXTCOLOR, 0, fg.0 as isize);
         let _ = InvalidateRect(Some(hwnd), None, true);
     }
 }
 
+struct ControlSync {
+    c: Controls,
+    banner_text: String,
+    monitor_combo_items: Option<Vec<String>>,
+    monitor_combo_sel: Option<usize>,
+    active_fit: Option<FitMode>,
+    has_monitors: bool,
+    has_wallpaper: bool,
+    paused: bool,
+    tab: WindowTab,
+    view: HistoryView,
+    status_text: String,
+    autostart: bool,
+    auto_update: bool,
+    update_status_text: String,
+    update_checking: bool,
+    has_update_ready: bool,
+    telem_combo_items: Option<Vec<String>>,
+    telem_recording_idx: Option<Option<usize>>,
+    telem_count: usize,
+    hw_summary: String,
+}
+
+/// Synchronises all non-ListView controls (banner, monitor combo, fit/clear/pause, tabs,
+/// status text, settings checkboxes, update controls, telemetry, hardware summary) to `s.snap`.
+///
+/// Extracts all control data under a short `STATE` borrow, then performs every Win32 call
+/// outside the borrow while `UpdatingGuard` suppresses spurious `WM_COMMAND` notifications.
+fn sync_controls() {
+    let Some(sync) = with_state(|s| {
+        let banner_text = match &s.snap.update_ready_version {
+            Some(ver) => format!("Livepaper v{ver} is ready to install"),
+            None => String::new(),
+        };
+
+        // Monitor combobox
+        let mut new_targets = Vec::with_capacity(s.snap.monitors.len() + 1);
+        let mut new_labels = Vec::with_capacity(s.snap.monitors.len() + 1);
+        for m in &s.snap.monitors {
+            new_labels.push(monitor_label(m));
+            new_targets.push(Target::Monitor(m.number));
+        }
+        if s.snap.monitors.len() >= 2 {
+            new_labels.push("All monitors".to_owned());
+            new_targets.push(Target::All);
+        }
+        let monitor_combo_items = if new_labels != s.combo_labels || new_targets != s.combo_targets {
+            let items = new_labels.clone();
+            s.combo_labels = new_labels;
+            s.combo_targets = new_targets;
+            Some(items)
+        } else {
+            None
+        };
+        let monitor_combo_sel = s
+            .combo_targets
+            .iter()
+            .position(|t| *t == s.snap.target)
+            .or_else(|| (!s.combo_targets.is_empty()).then_some(0));
+
+        // Fit, Clear, Pause
+        let (active_fit, has_wallpaper) = match s.snap.target {
+            Target::Monitor(n) => {
+                let m = s.snap.monitors.iter().find(|m| m.number == n);
+                (m.map(|m| m.fit), m.is_some_and(|m| m.status != MonitorStatus::Empty))
+            }
+            Target::All => {
+                let primary = s.snap.monitors.iter().find(|m| m.primary).or(s.snap.monitors.first());
+                let any_set = s.snap.monitors.iter().any(|m| m.status != MonitorStatus::Empty);
+                (primary.map(|m| m.fit), any_set)
+            }
+        };
+
+        // Telemetry scope combobox
+        let mut telem_labels = vec!["All monitors".to_owned()];
+        let mut telem_modes = vec![RecordMode::All];
+        if s.snap.monitors.len() >= 2 {
+            for (i, m) in s.snap.monitors.iter().enumerate() {
+                telem_labels.push(format!("Monitor {} only", m.number));
+                telem_modes.push(RecordMode::Only { monitor_index: i as u16 });
+            }
+        }
+        let telem_combo_items = if telem_labels != s.telem_labels || telem_modes != s.telem_modes {
+            let items = telem_labels.clone();
+            s.telem_labels = telem_labels;
+            s.telem_modes = telem_modes;
+            Some(items)
+        } else {
+            None
+        };
+        let telem_recording_idx = s.snap.recording.map(|rec| s.telem_modes.iter().position(|m| *m == rec));
+
+        ControlSync {
+            c: s.c,
+            banner_text,
+            monitor_combo_items,
+            monitor_combo_sel,
+            active_fit,
+            has_monitors: !s.snap.monitors.is_empty(),
+            has_wallpaper,
+            paused: s.snap.paused,
+            tab: s.tab,
+            view: s.snap.view,
+            status_text: s.snap.status_text.clone(),
+            autostart: s.snap.autostart,
+            auto_update: s.snap.auto_update,
+            update_status_text: s.snap.update_status_text.clone(),
+            update_checking: s.snap.update_checking,
+            has_update_ready: s.snap.update_ready_version.is_some(),
+            telem_combo_items,
+            telem_recording_idx,
+            telem_count: s.telem_modes.len(),
+            hw_summary: s.snap.hw_summary.clone(),
+        }
+    }) else {
+        return;
+    };
+
+    {
+        let _guard = UpdatingGuard::enter();
+        let c = sync.c;
+
+        // 1. Update banner
+        set_text(c.banner_text, &sync.banner_text);
+
+        // 2. Monitor combobox
+        if let Some(items) = &sync.monitor_combo_items {
+            send(c.monitor_combo, CB_RESETCONTENT, 0, 0);
+            for label in items {
+                let w = wide(label);
+                send(c.monitor_combo, CB_ADDSTRING, 0, w.as_ptr() as isize);
+            }
+        }
+        if let Some(idx) = sync.monitor_combo_sel {
+            send(c.monitor_combo, CB_SETCURSEL, idx, 0);
+        }
+
+        // 3. Fit, Clear, Choose, Pause
+        set_checked(c.fit_fill, sync.active_fit == Some(FitMode::Fill));
+        set_checked(c.fit_fit, sync.active_fit == Some(FitMode::Fit));
+        unsafe {
+            let _ = EnableWindow(c.fit_fill, sync.has_monitors);
+            let _ = EnableWindow(c.fit_fit, sync.has_monitors);
+            let _ = EnableWindow(c.choose, sync.has_monitors);
+            let _ = EnableWindow(c.clear, sync.has_wallpaper);
+        }
+        set_text(c.pause, if sync.paused { "Resume" } else { "Pause" });
+
+        // 4. Tabs
+        set_checked(c.tab_wallpapers, sync.tab == WindowTab::Wallpapers);
+        set_checked(c.tab_settings, sync.tab == WindowTab::Settings);
+
+        // 5. Wallpapers toolbar
+        set_checked(c.previews, sync.view == HistoryView::Previews);
+        set_checked(c.list_btn, sync.view == HistoryView::List);
+        set_text(c.status_text, &sync.status_text);
+
+        // 6. Settings controls
+        set_checked(c.chk_autostart, sync.autostart);
+        set_checked(c.chk_autoupdate, sync.auto_update);
+        set_text(c.update_status, &sync.update_status_text);
+        set_text(c.btn_check_update, if sync.update_checking { "Checking…" } else { "Check for updates" });
+        unsafe {
+            let _ = EnableWindow(c.btn_check_update, !sync.update_checking);
+            let _ = EnableWindow(c.btn_apply_update, sync.has_update_ready);
+        }
+
+        // 7. Telemetry scope combobox & toggle button
+        if let Some(items) = &sync.telem_combo_items {
+            let prev_sel = usize::try_from(send(c.telem_combo, CB_GETCURSEL, 0, 0)).unwrap_or(0);
+            send(c.telem_combo, CB_RESETCONTENT, 0, 0);
+            for label in items {
+                let w = wide(label);
+                send(c.telem_combo, CB_ADDSTRING, 0, w.as_ptr() as isize);
+            }
+            let sel = prev_sel.min(items.len().saturating_sub(1));
+            send(c.telem_combo, CB_SETCURSEL, sel, 0);
+        }
+        if let Some(rec_idx) = sync.telem_recording_idx {
+            if let Some(idx) = rec_idx {
+                send(c.telem_combo, CB_SETCURSEL, idx, 0);
+            }
+            unsafe {
+                let _ = EnableWindow(c.telem_combo, false);
+            }
+            set_text(c.btn_telem_toggle, "Stop recording");
+        } else {
+            if send(c.telem_combo, CB_GETCURSEL, 0, 0) < 0 && sync.telem_count > 0 {
+                send(c.telem_combo, CB_SETCURSEL, 0, 0);
+            }
+            unsafe {
+                let _ = EnableWindow(c.telem_combo, true);
+            }
+            set_text(c.btn_telem_toggle, "Record telemetry");
+        }
+
+        // 8. Hardware info
+        set_text(c.hw_info, &sync.hw_summary);
+    }
+    sync_tab_visibility();
+}
+
+/// Shows controls belonging to the active tab and hides controls for the inactive tab.
+fn sync_tab_visibility() {
+    let Some((c, tab, has_banner, empty)) = with_state(|s| (s.c, s.tab, s.snap.update_ready_version.is_some(), s.snap.items.is_empty())) else {
+        return;
+    };
+    show(c.banner_text, has_banner);
+    show(c.banner_apply, has_banner);
+
+    let wp = tab == WindowTab::Wallpapers;
+    show(c.previews, wp);
+    show(c.list_btn, wp);
+    show(c.status_text, wp);
+    show(c.choose, wp);
+    show(c.list, wp && !empty);
+    show(c.empty, wp && empty);
+
+    let st = tab == WindowTab::Settings;
+    show(c.chk_autostart, st);
+    show(c.chk_autoupdate, st);
+    show(c.update_status, st);
+    show(c.btn_check_update, st);
+    show(c.btn_apply_update, st && has_banner);
+    show(c.telem_combo, st);
+    show(c.btn_telem_toggle, st);
+    show(c.btn_telem_folder, st);
+    show(c.hw_info, st);
+    show(c.tray_hint, st);
+    show(c.btn_quit, st);
+}
+
 fn layout() {
-    let Some((hwnd, list, empty, buttons)) = with_state(|s| (s.hwnd, s.list, s.empty, s.buttons)) else {
+    let Some((hwnd, c, has_banner)) = with_state(|s| (s.hwnd, s.c, s.snap.update_ready_version.is_some())) else {
         return;
     };
     unsafe {
-        let dpi = GetDpiForWindow(hwnd);
+        let dpi = GetDpiForWindow(hwnd).max(96);
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
-        let (m, bh, bw, cw) = (scale(12, dpi), scale(32, dpi), scale(96, dpi), scale(180, dpi));
-        let _ = MoveWindow(buttons[0], m, m, bw, bh, true);
-        let _ = MoveWindow(buttons[1], m + bw, m, bw, bh, true);
-        let _ = MoveWindow(buttons[2], (rc.right - m - cw).max(m + 2 * bw + m), m, cw, bh, true);
-        let top = m + bh + m;
-        let (w, h) = ((rc.right - 2 * m).max(0), (rc.bottom - top - m).max(0));
-        let _ = MoveWindow(list, m, top, w, h, true);
-        let _ = MoveWindow(empty, m, top, w, h, true);
+        let m = scale(12, dpi);
+        let g = scale(8, dpi);
+        let bh = scale(30, dpi);
+        let mut y = m;
+
+        // Optional Update Ready banner row
+        if has_banner {
+            let bw = scale(150, dpi);
+            let bx = (rc.right - m - bw).max(m);
+            let _ = MoveWindow(c.banner_text, m, y, (bx - m - g).max(0), bh, true);
+            let _ = MoveWindow(c.banner_apply, bx, y, bw, bh, true);
+            y += bh + g;
+        }
+
+        // Top control bar
+        let tab_wp_w = scale(96, dpi);
+        let tab_st_w = scale(84, dpi);
+        let tabs_x = (rc.right - m - tab_wp_w - tab_st_w).max(m);
+        let _ = MoveWindow(c.tab_wallpapers, tabs_x, y, tab_wp_w, bh, true);
+        let _ = MoveWindow(c.tab_settings, tabs_x + tab_wp_w, y, tab_st_w, bh, true);
+
+        let fill_w = scale(48, dpi);
+        let fit_w = scale(44, dpi);
+        let clear_w = scale(58, dpi);
+        let pause_w = scale(72, dpi);
+        let fixed_w = g + fill_w + fit_w + g + clear_w + g + pause_w + g;
+        let combo_w = (tabs_x - m - fixed_w).clamp(scale(140, dpi), scale(260, dpi));
+        let _ = MoveWindow(c.monitor_combo, m, y + scale(3, dpi), combo_w, scale(220, dpi), true);
+        let mut x = m + combo_w + g;
+        let _ = MoveWindow(c.fit_fill, x, y, fill_w, bh, true);
+        x += fill_w;
+        let _ = MoveWindow(c.fit_fit, x, y, fit_w, bh, true);
+        x += fit_w + g;
+        let _ = MoveWindow(c.clear, x, y, clear_w, bh, true);
+        x += clear_w + g;
+        let _ = MoveWindow(c.pause, x, y, pause_w, bh, true);
+        y += bh + m;
+
+        // Wallpapers tab layout
+        let prev_w = scale(88, dpi);
+        let list_bw = scale(68, dpi);
+        let choose_w = scale(172, dpi);
+        let choose_x = (rc.right - m - choose_w).max(m + prev_w + list_bw + g);
+        let _ = MoveWindow(c.previews, m, y, prev_w, bh, true);
+        let _ = MoveWindow(c.list_btn, m + prev_w, y, list_bw, bh, true);
+        let status_x = m + prev_w + list_bw + m;
+        let _ = MoveWindow(c.status_text, status_x, y, (choose_x - status_x - g).max(0), bh, true);
+        let _ = MoveWindow(c.choose, choose_x, y, choose_w, bh, true);
+
+        let list_y = y + bh + g;
+        let list_w = (rc.right - 2 * m).max(0);
+        let list_h = (rc.bottom - list_y - m).max(0);
+        let _ = MoveWindow(c.list, m, list_y, list_w, list_h, true);
+        let _ = MoveWindow(c.empty, m, list_y, list_w, list_h, true);
+
+        // Settings tab layout
+        let cw = (rc.right - 2 * m).max(0);
+        let rh = scale(26, dpi);
+        let mut sy = y + scale(4, dpi);
+        let _ = MoveWindow(c.chk_autostart, m, sy, cw, rh, true);
+        sy += rh + g;
+        let _ = MoveWindow(c.chk_autoupdate, m, sy, cw, rh, true);
+        sy += rh + m;
+
+        // Updates row
+        let apply_w = scale(140, dpi);
+        let check_w = scale(140, dpi);
+        let check_x = if has_banner {
+            let apply_x = (rc.right - m - apply_w).max(m);
+            let _ = MoveWindow(c.btn_apply_update, apply_x, sy, apply_w, bh, true);
+            (apply_x - g - check_w).max(m)
+        } else {
+            (rc.right - m - check_w).max(m)
+        };
+        let _ = MoveWindow(c.btn_check_update, check_x, sy, check_w, bh, true);
+        let _ = MoveWindow(c.update_status, m, sy, (check_x - m - g).max(0), bh, true);
+        sy += bh + m;
+
+        // Telemetry row
+        let telem_cw = scale(200, dpi);
+        let telem_tw = scale(136, dpi);
+        let telem_fw = scale(164, dpi);
+        let _ = MoveWindow(c.telem_combo, m, sy + scale(3, dpi), telem_cw, scale(200, dpi), true);
+        let _ = MoveWindow(c.btn_telem_toggle, m + telem_cw + g, sy, telem_tw, bh, true);
+        let _ = MoveWindow(c.btn_telem_folder, m + telem_cw + g + telem_tw + g, sy, telem_fw, bh, true);
+        sy += bh + m;
+
+        // Bottom row (tray hint + Quit)
+        let quit_w = scale(124, dpi);
+        let bottom_y = (rc.bottom - m - bh).max(sy + scale(48, dpi));
+        let quit_x = (rc.right - m - quit_w).max(m);
+        let _ = MoveWindow(c.tray_hint, m, bottom_y, (quit_x - m - g).max(0), bh, true);
+        let _ = MoveWindow(c.btn_quit, quit_x, bottom_y, quit_w, bh, true);
+
+        // Hardware info fills between telemetry row and bottom row
+        let hw_h = (bottom_y - sy - g).max(scale(40, dpi));
+        let _ = MoveWindow(c.hw_info, m, sy, cw, hw_h, true);
     }
+}
+
+fn switch_tab(tab: WindowTab) {
+    let Some((tab_wallpapers, tab_settings)) = with_state(|s| {
+        if s.tab == tab {
+            return None;
+        }
+        s.tab = tab;
+        Some((s.c.tab_wallpapers, s.c.tab_settings))
+    })
+    .flatten() else {
+        return;
+    };
+    {
+        let _guard = UpdatingGuard::enter();
+        set_checked(tab_wallpapers, tab == WindowTab::Wallpapers);
+        set_checked(tab_settings, tab == WindowTab::Settings);
+    }
+    sync_tab_visibility();
+    layout();
+    sync_animation();
 }
 
 /// Switches the list control to `view` and rebuilds its pictures.
 fn apply_view(view: HistoryView, keep: Option<PathBuf>) {
-    let Some((list, buttons)) = with_state(|s| {
-        s.view = view;
-        (s.list, s.buttons)
+    let Some((list, previews_btn, list_btn)) = with_state(|s| {
+        s.snap.view = view;
+        (s.c.list, s.c.previews, s.c.list_btn)
     }) else {
         return;
     };
     let previews = view == HistoryView::Previews;
-    send(buttons[0], BM_SETCHECK, if previews { BST_CHECKED.0 } else { BST_UNCHECKED.0 } as usize, 0);
-    send(buttons[1], BM_SETCHECK, if previews { BST_UNCHECKED.0 } else { BST_CHECKED.0 } as usize, 0);
+    {
+        let _guard = UpdatingGuard::enter();
+        set_checked(previews_btn, previews);
+        set_checked(list_btn, !previews);
+    }
     send(list, LVM_SETVIEW, if previews { LV_VIEW_ICON } else { LV_VIEW_DETAILS } as usize, 0);
     if !previews {
-        size_columns(list, unsafe { GetDpiForWindow(list) });
+        size_columns(list, unsafe { GetDpiForWindow(list) }.max(96));
     }
     refresh(keep);
 }
 
 /// Rebuilds the rows and the current view's image list, keeping the selection.
 fn refresh(keep: Option<PathBuf>) {
-    let Some((list, empty, items, view)) = with_state(|s| (s.list, s.empty, s.items.clone(), s.view)) else {
+    let Some((list, items, view)) = with_state(|s| (s.c.list, s.snap.items.clone(), s.snap.view)) else {
         return;
     };
     stop_animation();
     let selected = keep;
     let images = build_images(&items, view);
-    let (keep, other) = match view {
+    let Some(old) = with_state(|s| s.images.replace(images)) else {
+        unsafe {
+            let _ = ImageList_Destroy(Some(images));
+        }
+        return;
+    };
+    let (keep_il, other_il) = match view {
         HistoryView::Previews => (LVSIL_NORMAL, LVSIL_SMALL),
         HistoryView::List => (LVSIL_SMALL, LVSIL_NORMAL),
     };
-    send(list, LVM_SETIMAGELIST, other as usize, 0);
-    send(list, LVM_SETIMAGELIST, keep as usize, images.0);
-    if let Some(Some(old)) = with_state(|s| s.images.replace(images)) {
+    send(list, LVM_SETIMAGELIST, other_il as usize, 0);
+    send(list, LVM_SETIMAGELIST, keep_il as usize, images.0);
+    if let Some(old) = old {
         unsafe {
             let _ = ImageList_Destroy(Some(old));
         }
@@ -665,9 +1342,8 @@ fn refresh(keep: Option<PathBuf>) {
         }
     }
     send(list, WM_SETREDRAW, 1, 0);
+    sync_tab_visibility();
     unsafe {
-        let _ = ShowWindow(empty, if items.is_empty() { SW_SHOW } else { SW_HIDE });
-        let _ = ShowWindow(list, if items.is_empty() { SW_HIDE } else { SW_SHOW });
         let _ = InvalidateRect(Some(list), None, true);
     }
     sync_animation();
@@ -679,7 +1355,7 @@ fn selected_index(list: HWND) -> Option<usize> {
 }
 
 fn item_file(i: usize) -> Option<PathBuf> {
-    with_state(|s| s.items.get(i).map(|it| it.file.clone())).flatten()
+    with_state(|s| s.snap.items.get(i).map(|it| it.file.clone())).flatten()
 }
 
 /// One image per item: the preview's first frame (or a grey placeholder), with its
@@ -832,19 +1508,22 @@ fn pick(i: usize) {
 }
 
 fn pick_selected() {
-    if let Some(i) = with_state(|s| s.list).and_then(selected_index) {
+    if with_state(|s| s.tab) != Some(WindowTab::Wallpapers) {
+        return;
+    }
+    if let Some(i) = with_state(|s| s.c.list).and_then(selected_index) {
         pick(i);
     }
 }
 
 fn remove_selected() {
-    if let Some(f) = with_state(|s| s.list).and_then(selected_index).and_then(item_file) {
+    if let Some(f) = with_state(|s| s.c.list).and_then(selected_index).and_then(item_file) {
         post(WindowEvent::Remove(f));
     }
 }
 
 fn switch_to(view: HistoryView) {
-    if with_state(|s| s.view) != Some(view) {
+    if with_state(|s| s.snap.view) != Some(view) {
         apply_view(view, current_selection());
         emit(WindowEvent::ViewChanged(view));
     }
@@ -852,7 +1531,7 @@ fn switch_to(view: HistoryView) {
 
 /// Right-click or the menu key on the selected item.
 fn context_menu(hwnd: HWND, at: LPARAM) {
-    let Some(list) = with_state(|s| s.list) else {
+    let Some(list) = with_state(|s| s.c.list) else {
         return;
     };
     let Some(i) = selected_index(list) else {
@@ -917,8 +1596,8 @@ fn on_destroy() {
         let _ = KillTimer(Some(st.hwnd), ANIM_TIMER);
     }
     st.anim = None;
-    send(st.list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, 0);
-    send(st.list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, 0);
+    send(st.c.list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, 0);
+    send(st.c.list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, 0);
     unsafe {
         if let Some(il) = st.images {
             let _ = ImageList_Destroy(Some(il));
@@ -960,12 +1639,68 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     unsafe {
         match msg {
             WM_COMMAND => {
+                if UPDATING_CONTROLS.with(|u| u.get()) {
+                    return LRESULT(0);
+                }
                 let id = (wp.0 & 0xFFFF) as i32;
                 let code = ((wp.0 >> 16) & 0xFFFF) as u32;
                 match id {
                     ID_PREVIEWS if code == BN_CLICKED => switch_to(HistoryView::Previews),
                     ID_LIST if code == BN_CLICKED => switch_to(HistoryView::List),
                     ID_CHOOSE if code == BN_CLICKED => emit(WindowEvent::ChooseFile),
+                    ID_TAB_WALLPAPERS if code == BN_CLICKED => switch_tab(WindowTab::Wallpapers),
+                    ID_TAB_SETTINGS if code == BN_CLICKED => switch_tab(WindowTab::Settings),
+                    ID_MONITOR_COMBO if code == CBN_SELCHANGE => {
+                        if let Some(combo) = with_state(|s| s.c.monitor_combo)
+                            && let Ok(idx) = usize::try_from(send(combo, CB_GETCURSEL, 0, 0))
+                        {
+                            let chosen = with_state(|s| {
+                                let t = s.combo_targets.get(idx)?.clone();
+                                s.snap.target = t.clone();
+                                Some(t)
+                            })
+                            .flatten();
+                            if let Some(t) = chosen {
+                                emit(WindowEvent::SelectTarget(t));
+                            }
+                        }
+                    }
+                    ID_FIT_FILL if code == BN_CLICKED => emit(WindowEvent::SetFit(FitMode::Fill)),
+                    ID_FIT_FIT if code == BN_CLICKED => emit(WindowEvent::SetFit(FitMode::Fit)),
+                    ID_CLEAR if code == BN_CLICKED => emit(WindowEvent::Clear),
+                    ID_PAUSE if code == BN_CLICKED => emit(WindowEvent::TogglePause),
+                    ID_BANNER_APPLY | ID_BTN_APPLY_UPDATE if code == BN_CLICKED => emit(WindowEvent::ApplyUpdate),
+                    ID_CHK_AUTOSTART if code == BN_CLICKED => {
+                        if let Some(chk) = with_state(|s| s.c.chk_autostart) {
+                            let checked = send(chk, BM_GETCHECK, 0, 0) as u32 == BST_CHECKED.0;
+                            emit(WindowEvent::ToggleAutostart(checked));
+                        }
+                    }
+                    ID_CHK_AUTOUPDATE if code == BN_CLICKED => {
+                        if let Some(chk) = with_state(|s| s.c.chk_autoupdate) {
+                            let checked = send(chk, BM_GETCHECK, 0, 0) as u32 == BST_CHECKED.0;
+                            emit(WindowEvent::ToggleAutoUpdate(checked));
+                        }
+                    }
+                    ID_BTN_CHECK_UPDATE if code == BN_CLICKED => emit(WindowEvent::CheckForUpdates),
+                    ID_BTN_TELEM_TOGGLE if code == BN_CLICKED => {
+                        if let Some((recording, combo)) = with_state(|s| (s.snap.recording.is_some(), s.c.telem_combo)) {
+                            let ev = if recording {
+                                Some(WindowEvent::StopRecording)
+                            } else {
+                                let idx = usize::try_from(send(combo, CB_GETCURSEL, 0, 0)).unwrap_or(0);
+                                with_state(|s| {
+                                    let mode = s.telem_modes.get(idx).copied().unwrap_or(RecordMode::All);
+                                    WindowEvent::StartRecording(mode)
+                                })
+                            };
+                            if let Some(ev) = ev {
+                                emit(ev);
+                            }
+                        }
+                    }
+                    ID_BTN_TELEM_FOLDER if code == BN_CLICKED => emit(WindowEvent::OpenTelemetryFolder),
+                    ID_BTN_QUIT if code == BN_CLICKED => emit(WindowEvent::Quit),
                     // From IsDialogMessage: Enter and Esc.
                     x if x == IDOK.0 => pick_selected(),
                     x if x == IDCANCEL.0 => close(),
@@ -980,7 +1715,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
             }
             WM_CONTEXTMENU => {
-                if with_state(|s| s.list.0 as usize) == Some(wp.0) {
+                if with_state(|s| s.c.list.0 as usize) == Some(wp.0) {
                     context_menu(hwnd, lp);
                     return LRESULT(0);
                 }
@@ -1018,7 +1753,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_GETMINMAXINFO => {
                 let mmi = &mut *(lp.0 as *mut MINMAXINFO);
                 let dpi = GetDpiForWindow(hwnd).max(96);
-                mmi.ptMinTrackSize = POINT { x: scale(480, dpi), y: scale(320, dpi) };
+                mmi.ptMinTrackSize = POINT { x: scale(680, dpi), y: scale(460, dpi) };
                 return LRESULT(0);
             }
             WM_DPICHANGED => {
@@ -1041,7 +1776,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     return LRESULT(1);
                 }
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX | WM_CTLCOLOREDIT => {
                 if let Some((dark, brush)) = with_state(|s| (s.dark, s.background)) {
                     let dc = HDC(wp.0 as _);
                     let (bg, fg) = if dark { (0x0020_2020, 0x00FF_FFFF) } else { (GetSysColor(COLOR_WINDOW), GetSysColor(COLOR_WINDOWTEXT)) };
@@ -1060,10 +1795,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui_model::DecodePath;
     use std::cell::RefCell;
     use std::rc::Rc;
-    use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
     use windows::Win32::System::Time::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
 
     fn work() -> livepaper_core::geometry::Rect {
         livepaper_core::geometry::Rect { left: 0, top: 0, right: 1920, bottom: 1040 }
@@ -1083,7 +1819,48 @@ mod tests {
             .collect()
     }
 
-    fn recorder() -> (Rc<RefCell<Vec<WindowEvent>>>, Box<dyn Fn(WindowEvent)>) {
+    fn sample_monitors() -> Vec<MonitorView> {
+        vec![
+            MonitorView {
+                number: 1,
+                width: 2560,
+                height: 1440,
+                primary: true,
+                fit: FitMode::Fill,
+                status: MonitorStatus::Playing(DecodePath::Hardware),
+            },
+            MonitorView {
+                number: 2,
+                width: 1920,
+                height: 1080,
+                primary: false,
+                fit: FitMode::Fit,
+                status: MonitorStatus::Empty,
+            },
+        ]
+    }
+
+    fn snapshot(target: Target, items: Vec<ItemView>, view: HistoryView) -> ManagerSnapshot {
+        ManagerSnapshot {
+            monitors: sample_monitors(),
+            target,
+            items,
+            view,
+            paused: false,
+            autostart: false,
+            auto_update: true,
+            recording: None,
+            status_text: "Playing (Hardware GPU)".into(),
+            update_status_text: "Version 0.2.0 — Up to date".into(),
+            update_checking: false,
+            update_ready_version: None,
+            hw_summary: "Monitors & Hardware:\r\nMonitor 1 (primary): 2560×1440 @ 60 Hz · GPU · Playing · Hardware GPU".into(),
+        }
+    }
+
+    type EventRecorder = (Rc<RefCell<Vec<WindowEvent>>>, Box<dyn Fn(WindowEvent)>);
+
+    fn recorder() -> EventRecorder {
         let log = Rc::new(RefCell::new(Vec::new()));
         let l = log.clone();
         (log, Box::new(move |e| l.borrow_mut().push(e)))
@@ -1097,10 +1874,9 @@ mod tests {
         unsafe { SendMessageW(h, msg, Some(WPARAM(w)), Some(LPARAM(l))).0 }
     }
 
-    #[test]
-    fn titles_match_copy() {
-        assert_eq!(title(&Target::Monitor(1)), "Livepaper — Previous wallpapers for Monitor 1");
-        assert_eq!(title(&Target::All), "Livepaper — Previous wallpapers for all monitors");
+    fn is_visible(id: i32) -> bool {
+        let style = unsafe { GetWindowLongW(child(id), GWL_STYLE) } as u32;
+        style & WS_VISIBLE.0 != 0
     }
 
     fn unix_from_local(st: SYSTEMTIME) -> i64 {
@@ -1126,7 +1902,7 @@ mod tests {
     #[test]
     fn common_controls_v6_are_active() {
         let (_log, cb) = recorder();
-        open(Target::Monitor(1), work(), items(1), HistoryView::Previews, cb).unwrap();
+        open(work(), snapshot(Target::Monitor(1), items(1), HistoryView::Previews), false, cb).unwrap();
         // LVM_SETVIEW exists only in version 6 of the common controls.
         assert_eq!(send(child(ID_LISTVIEW), LVM_SETVIEW, LV_VIEW_DETAILS as usize, 0), 1);
         close();
@@ -1135,7 +1911,7 @@ mod tests {
     #[test]
     fn opens_with_one_row_per_item_in_both_views() {
         let (log, cb) = recorder();
-        open(Target::Monitor(1), work(), items(3), HistoryView::Previews, cb).unwrap();
+        open(work(), snapshot(Target::Monitor(1), items(3), HistoryView::Previews), false, cb).unwrap();
         let list = child(ID_LISTVIEW);
         assert_eq!(send(list, LVM_GETITEMCOUNT, 0, 0), 3);
         assert_eq!(send(list, LVM_GETVIEW, 0, 0), LV_VIEW_ICON as isize);
@@ -1150,9 +1926,9 @@ mod tests {
     #[test]
     fn list_columns_get_their_widths_after_switching() {
         let (_log, cb) = recorder();
-        open(Target::Monitor(1), work(), items(2), HistoryView::Previews, cb).unwrap();
+        open(work(), snapshot(Target::Monitor(1), items(2), HistoryView::Previews), false, cb).unwrap();
         send(child(ID_LIST), BM_CLICK, 0, 0);
-        let dpi = unsafe { GetDpiForWindow(hwnd().unwrap()) };
+        let dpi = unsafe { GetDpiForWindow(hwnd().unwrap()) }.max(96);
         assert_eq!(send(child(ID_LISTVIEW), LVM_GETCOLUMNWIDTH, 0, 0), scale(320, dpi) as isize);
         close();
     }
@@ -1161,7 +1937,7 @@ mod tests {
     fn enter_picks_selected_item() {
         let (log, cb) = recorder();
         let its = items(3);
-        open(Target::Monitor(1), work(), its.clone(), HistoryView::List, cb).unwrap();
+        open(work(), snapshot(Target::Monitor(1), its.clone(), HistoryView::List), false, cb).unwrap();
         let list = child(ID_LISTVIEW);
         let both = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
         let st = LVITEMW { stateMask: both, state: both, ..Default::default() };
@@ -1178,13 +1954,13 @@ mod tests {
     fn update_keeps_the_selected_file_selected() {
         let (_log, cb) = recorder();
         let its = items(3);
-        open(Target::Monitor(1), work(), its.clone(), HistoryView::List, cb).unwrap();
+        open(work(), snapshot(Target::Monitor(1), its.clone(), HistoryView::List), false, cb).unwrap();
         let list = child(ID_LISTVIEW);
         let both = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
         let st = LVITEMW { stateMask: both, state: both, ..Default::default() };
         send(list, LVM_SETITEMSTATE, 1, &st as *const _ as isize);
         // clip1 was picked, so it moves to the front.
-        update(vec![its[1].clone(), its[0].clone(), its[2].clone()]);
+        update(snapshot(Target::Monitor(1), vec![its[1].clone(), its[0].clone(), its[2].clone()], HistoryView::List));
         assert_eq!(send(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize), 0);
         close();
     }
@@ -1192,28 +1968,32 @@ mod tests {
     #[test]
     fn empty_history_shows_message() {
         let (_log, cb) = recorder();
-        open(Target::Monitor(1), work(), Vec::new(), HistoryView::Previews, cb).unwrap();
+        open(work(), snapshot(Target::Monitor(1), Vec::new(), HistoryView::Previews), false, cb).unwrap();
         let empty = child(ID_EMPTY);
-        let mut buf = [0u16; 64];
+        let mut buf = [0u16; 128];
         let n = unsafe { GetWindowTextW(empty, &mut buf) } as usize;
-        assert_eq!(String::from_utf16_lossy(&buf[..n]), "No previous wallpapers yet");
-        let style = unsafe { GetWindowLongW(empty, GWL_STYLE) } as u32;
-        assert!(style & WS_VISIBLE.0 != 0);
+        assert_eq!(
+            String::from_utf16_lossy(&buf[..n]),
+            "No wallpapers yet — click Choose another file… to pick a video or GIF"
+        );
+        assert!(is_visible(ID_EMPTY));
+        assert!(!is_visible(ID_LISTVIEW));
         close();
     }
 
     #[test]
     fn second_open_retargets_the_same_window() {
         let (_log, cb) = recorder();
-        open(Target::Monitor(1), work(), items(2), HistoryView::Previews, cb).unwrap();
+        open(work(), snapshot(Target::Monitor(1), items(2), HistoryView::Previews), false, cb).unwrap();
         let first = hwnd();
         let (_log2, cb2) = recorder();
-        open(Target::Monitor(2), work(), items(2), HistoryView::Previews, cb2).unwrap();
+        open(work(), snapshot(Target::Monitor(2), items(2), HistoryView::Previews), true, cb2).unwrap();
         assert_eq!(hwnd(), first);
         assert_eq!(target(), Some(Target::Monitor(2)));
+        assert_eq!(send(child(ID_MONITOR_COMBO), CB_GETCURSEL, 0, 0), 1);
         let mut buf = [0u16; 128];
         let n = unsafe { GetWindowTextW(hwnd().unwrap(), &mut buf) } as usize;
-        assert_eq!(String::from_utf16_lossy(&buf[..n]), "Livepaper — Previous wallpapers for Monitor 2");
+        assert_eq!(String::from_utf16_lossy(&buf[..n]), "Livepaper");
         close();
     }
 
@@ -1262,7 +2042,7 @@ mod tests {
     fn animates_only_visible_items_in_previews_view() {
         let its = with_previews("hw-anim", 3);
         let (_log, cb) = recorder();
-        open(Target::Monitor(1), work(), its, HistoryView::Previews, cb).unwrap();
+        open(work(), snapshot(Target::Monitor(1), its, HistoryView::Previews), false, cb).unwrap();
         assert!(animating());
         assert!((1..=3).contains(&open_readers()), "{}", open_readers());
         send(child(ID_LIST), BM_CLICK, 0, 0);
@@ -1272,10 +2052,101 @@ mod tests {
     }
 
     #[test]
+    fn switching_to_settings_tab_stops_animation_and_shows_settings_controls() {
+        let its = with_previews("hw-tabs", 2);
+        let (_log, cb) = recorder();
+        open(work(), snapshot(Target::Monitor(1), its, HistoryView::Previews), false, cb).unwrap();
+        assert!(animating());
+        assert!(is_visible(ID_LISTVIEW));
+        assert!(!is_visible(ID_CHK_AUTOSTART));
+
+        // Switch to Settings tab: animation stops and settings controls appear.
+        send(child(ID_TAB_SETTINGS), BM_CLICK, 0, 0);
+        assert!(!animating());
+        assert_eq!(open_readers(), 0);
+        assert!(!is_visible(ID_LISTVIEW));
+        assert!(is_visible(ID_CHK_AUTOSTART));
+        assert!(is_visible(ID_CHK_AUTOUPDATE));
+        assert!(is_visible(ID_BTN_CHECK_UPDATE));
+        assert!(is_visible(ID_BTN_QUIT));
+
+        // Switch back to Wallpapers tab: animation resumes and list reappears.
+        send(child(ID_TAB_WALLPAPERS), BM_CLICK, 0, 0);
+        assert!(animating());
+        assert!(is_visible(ID_LISTVIEW));
+        assert!(!is_visible(ID_CHK_AUTOSTART));
+        close();
+    }
+
+    #[test]
+    fn control_clicks_emit_expected_window_events() {
+        let (log, cb) = recorder();
+        open(work(), snapshot(Target::Monitor(1), items(2), HistoryView::Previews), false, cb).unwrap();
+
+        send(child(ID_FIT_FIT), BM_CLICK, 0, 0);
+        send(child(ID_FIT_FILL), BM_CLICK, 0, 0);
+        send(child(ID_CLEAR), BM_CLICK, 0, 0);
+        send(child(ID_PAUSE), BM_CLICK, 0, 0);
+
+        send(child(ID_TAB_SETTINGS), BM_CLICK, 0, 0);
+        send(child(ID_CHK_AUTOSTART), BM_CLICK, 0, 0);
+        send(child(ID_CHK_AUTOUPDATE), BM_CLICK, 0, 0);
+        send(child(ID_BTN_CHECK_UPDATE), BM_CLICK, 0, 0);
+        send(child(ID_BTN_QUIT), BM_CLICK, 0, 0);
+
+        let evs = log.borrow().clone();
+        assert!(evs.contains(&WindowEvent::SetFit(FitMode::Fit)), "{evs:?}");
+        assert!(evs.contains(&WindowEvent::SetFit(FitMode::Fill)), "{evs:?}");
+        assert!(evs.contains(&WindowEvent::Clear), "{evs:?}");
+        assert!(evs.contains(&WindowEvent::TogglePause), "{evs:?}");
+        assert!(evs.contains(&WindowEvent::ToggleAutostart(true)), "{evs:?}");
+        assert!(evs.contains(&WindowEvent::ToggleAutoUpdate(false)), "{evs:?}");
+        assert!(evs.contains(&WindowEvent::CheckForUpdates), "{evs:?}");
+        assert!(evs.contains(&WindowEvent::Quit), "{evs:?}");
+        close();
+    }
+
+    #[test]
+    fn monitor_combobox_selection_emits_select_target() {
+        let (log, cb) = recorder();
+        open(work(), snapshot(Target::Monitor(1), items(2), HistoryView::Previews), false, cb).unwrap();
+        let combo = child(ID_MONITOR_COMBO);
+        // 0 = Monitor 1, 1 = Monitor 2, 2 = All monitors
+        send(combo, CB_SETCURSEL, 2, 0);
+        let wp = ((CBN_SELCHANGE as usize) << 16) | (ID_MONITOR_COMBO as usize);
+        send(hwnd().unwrap(), WM_COMMAND, wp, combo.0 as isize);
+
+        assert_eq!(target(), Some(Target::All));
+        assert!(log.borrow().contains(&WindowEvent::SelectTarget(Target::All)), "{:?}", log.borrow());
+        close();
+    }
+
+    #[test]
+    fn update_ready_banner_visibility_and_apply_event() {
+        let (log, cb) = recorder();
+        let mut snap = snapshot(Target::Monitor(1), items(1), HistoryView::List);
+        open(work(), snap.clone(), false, cb).unwrap();
+
+        assert!(!is_visible(ID_BANNER_TEXT));
+        assert!(!is_visible(ID_BANNER_APPLY));
+
+        snap.update_ready_version = Some("0.3.0".into());
+        snap.update_status_text = "Update v0.3.0 ready — restart to apply".into();
+        update(snap);
+
+        assert!(is_visible(ID_BANNER_TEXT));
+        assert!(is_visible(ID_BANNER_APPLY));
+
+        send(child(ID_BANNER_APPLY), BM_CLICK, 0, 0);
+        assert!(log.borrow().contains(&WindowEvent::ApplyUpdate), "{:?}", log.borrow());
+        close();
+    }
+
+    #[test]
     fn minimizing_stops_animation() {
         let its = with_previews("hw-min", 2);
         let (_log, cb) = recorder();
-        open(Target::Monitor(1), offscreen(), its, HistoryView::Previews, cb).unwrap();
+        open(offscreen(), snapshot(Target::Monitor(1), its, HistoryView::Previews), false, cb).unwrap();
         assert!(animating());
         let h = hwnd().unwrap();
         unsafe {
@@ -1330,7 +2201,7 @@ mod tests {
         pump(200);
         let before = thread_count();
         let (log, cb) = recorder();
-        open(Target::Monitor(1), work(), its, HistoryView::Previews, cb).unwrap();
+        open(work(), snapshot(Target::Monitor(1), its, HistoryView::Previews), false, cb).unwrap();
         assert!(animating());
         pump(300);
         close();
@@ -1362,7 +2233,7 @@ mod tests {
     fn frames_change_over_time() {
         let its = with_previews("hw-frames", 1);
         let (_log, cb) = recorder();
-        open(Target::Monitor(1), work(), its, HistoryView::Previews, cb).unwrap();
+        open(work(), snapshot(Target::Monitor(1), its, HistoryView::Previews), false, cb).unwrap();
         let first = tile_pixels();
         // The fixture changes colour every 10 frames (every 5 preview frames, about 330 ms).
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
@@ -1378,10 +2249,79 @@ mod tests {
     #[test]
     fn closing_reports_closed_and_frees_state() {
         let (log, cb) = recorder();
-        open(Target::All, work(), items(2), HistoryView::Previews, cb).unwrap();
+        open(work(), snapshot(Target::All, items(2), HistoryView::Previews), false, cb).unwrap();
         assert!(is_open());
         close();
         assert!(!is_open());
         assert_eq!(log.borrow().last(), Some(&WindowEvent::Closed));
+    }
+
+    #[test]
+    fn updating_guard_restores_nested_and_suppresses_wm_command_without_borrowing_state() {
+        let (log, cb) = recorder();
+        open(work(), snapshot(Target::Monitor(1), items(1), HistoryView::List), false, cb).unwrap();
+
+        assert!(!UPDATING_CONTROLS.with(|u| u.get()));
+        {
+            let _outer = UpdatingGuard::enter();
+            assert!(UPDATING_CONTROLS.with(|u| u.get()));
+            {
+                let _inner = UpdatingGuard::enter();
+                assert!(UPDATING_CONTROLS.with(|u| u.get()));
+                // Even if STATE were borrowed, WM_COMMAND checks thread-local UPDATING_CONTROLS first
+                // and suppresses notifications cleanly without touching STATE.
+                let wp = ((BN_CLICKED as usize) << 16) | (ID_PAUSE as usize);
+                send(hwnd().unwrap(), WM_COMMAND, wp, child(ID_PAUSE).0 as isize);
+                assert!(log.borrow().is_empty(), "suppressed WM_COMMAND emitted event: {:?}", log.borrow());
+            }
+            assert!(UPDATING_CONTROLS.with(|u| u.get()), "inner guard must restore true");
+        }
+        assert!(!UPDATING_CONTROLS.with(|u| u.get()), "outer guard must restore false");
+
+        // After guard drops, clicks emit normally.
+        send(child(ID_PAUSE), BM_CLICK, 0, 0);
+        assert!(log.borrow().contains(&WindowEvent::TogglePause));
+        close();
+    }
+
+    #[test]
+    fn open_with_force_wallpapers_tab_switches_from_settings_for_same_target() {
+        let (_log, cb) = recorder();
+        let snap = snapshot(Target::Monitor(1), items(2), HistoryView::List);
+        open(work(), snap.clone(), false, cb).unwrap();
+
+        // Switch to Settings tab.
+        send(child(ID_TAB_SETTINGS), BM_CLICK, 0, 0);
+        assert!(is_visible(ID_CHK_AUTOSTART));
+        assert!(!is_visible(ID_LISTVIEW));
+
+        // Re-opening without forcing tab preserves Settings tab for the same monitor target.
+        let (_log2, cb2) = recorder();
+        open(work(), snap.clone(), false, cb2).unwrap();
+        assert!(is_visible(ID_CHK_AUTOSTART));
+        assert!(!is_visible(ID_LISTVIEW));
+
+        // Re-opening with force_wallpapers_tab = true switches back to Wallpapers tab even for same target.
+        let (_log3, cb3) = recorder();
+        open(work(), snap, true, cb3).unwrap();
+        assert!(!is_visible(ID_CHK_AUTOSTART));
+        assert!(is_visible(ID_LISTVIEW));
+        close();
+    }
+
+    #[test]
+    fn empty_monitors_disables_choose_fit_and_clear() {
+        let (_log, cb) = recorder();
+        let mut snap = snapshot(Target::Monitor(1), items(1), HistoryView::List);
+        snap.monitors.clear();
+        open(work(), snap, false, cb).unwrap();
+
+        unsafe {
+            assert!(!IsWindowEnabled(child(ID_CHOOSE)).as_bool());
+            assert!(!IsWindowEnabled(child(ID_FIT_FILL)).as_bool());
+            assert!(!IsWindowEnabled(child(ID_FIT_FIT)).as_bool());
+            assert!(!IsWindowEnabled(child(ID_CLEAR)).as_bool());
+        }
+        close();
     }
 }

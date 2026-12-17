@@ -30,11 +30,13 @@ enum Target {
     Offscreen(ID3D11Texture2D),
 }
 
+type VideoProcessorFor = ((u32, u32), (u32, u32), ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor);
+
 struct VideoPath {
     vdev: ID3D11VideoDevice,
     vctx: ID3D11VideoContext,
     /// Processor for the current (input size, output size).
-    proc_for: Option<((u32, u32), (u32, u32), ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor)>,
+    proc_for: Option<VideoProcessorFor>,
     inputs: HashMap<(usize, u32), ID3D11VideoProcessorInputView>,
     output: Option<(usize, ID3D11VideoProcessorOutputView)>,
 }
@@ -222,6 +224,17 @@ impl Presenter {
         Ok(())
     }
 
+    fn fallback_to_shader_with<F>(&mut self, build_shader: F) -> windows::core::Result<()>
+    where
+        F: FnOnce(&ID3D11Device) -> windows::core::Result<ShaderPath>,
+    {
+        let shader = build_shader(&self.device)?;
+        self.video = None;
+        self.use_shader = true;
+        self.shader = Some(shader);
+        Ok(())
+    }
+
     /// Clears to black, then draws `frame` (whose visible size is `src_size`) placed by `fit`.
     pub fn draw(&mut self, frame: &DecodedFrame, src_size: (u32, u32), fit: FitMode) -> windows::core::Result<()> {
         let bb = self.back_buffer()?;
@@ -232,9 +245,7 @@ impl Presenter {
                 Ok(()) => return Ok(()),
                 Err(_) => {
                     // This GPU/driver can't process this format: switch to the shader for good.
-                    self.video = None;
-                    self.use_shader = true;
-                    self.shader = Some(ShaderPath::new(&self.device)?);
+                    self.fallback_to_shader_with(ShaderPath::new)?;
                 }
             }
         }
@@ -529,5 +540,28 @@ mod tests {
         let p = draw_first_frame(&gpu, false, false, FitMode::Fit);
         assert!(is_red(p.read_pixel(100, 100).unwrap()), "{:?}", p.read_pixel(100, 100));
         assert!(is_black(p.read_pixel(100, 5).unwrap()));
+    }
+
+    #[test]
+    fn failed_shader_fallback_keeps_state_consistent() {
+        let gpu = primary_gpu();
+        let mut p = Presenter::offscreen(&gpu, (64, 64), false).unwrap();
+        if p.uses_shader() {
+            assert!(p.shader.is_some());
+            return;
+        }
+        assert!(p.video.is_some());
+        assert!(p.shader.is_none());
+
+        let err = p.fallback_to_shader_with(|_| Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)));
+        assert!(err.is_err());
+        assert!(!p.uses_shader(), "failed shader creation must not set use_shader = true");
+        assert!(p.video.is_some(), "failed shader creation must preserve video path");
+        assert!(p.shader.is_none(), "failed shader creation must leave shader = None");
+
+        p.fallback_to_shader_with(ShaderPath::new).unwrap();
+        assert!(p.uses_shader());
+        assert!(p.video.is_none());
+        assert!(p.shader.is_some());
     }
 }

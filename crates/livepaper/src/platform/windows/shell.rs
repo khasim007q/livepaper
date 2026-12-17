@@ -14,11 +14,15 @@ fn exe() -> PathBuf {
     std::env::current_exe().unwrap_or_default()
 }
 
+fn autostart_command(exe_path: &Path) -> String {
+    format!("\"{}\" --background", exe_path.display())
+}
+
 /// Adds or removes `HKCU\...\Run\Livepaper`.
 pub fn set_autostart(on: bool) -> windows::core::Result<()> {
     unsafe {
         if on {
-            let value: Vec<u16> = format!("\"{}\"", exe().display()).encode_utf16().chain([0]).collect();
+            let value: Vec<u16> = autostart_command(&exe()).encode_utf16().chain([0]).collect();
             RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Livepaper"), REG_SZ.0, Some(value.as_ptr() as _), (value.len() * 2) as u32).ok()
         } else {
             let r = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Livepaper"));
@@ -56,5 +60,16 @@ pub fn show_in_folder(file: &Path) {
     let args = HSTRING::from(format!("/select,\"{}\"", file.display()));
     unsafe {
         ShellExecuteW(None, w!("open"), w!("explorer.exe"), &args, None, SW_SHOWNORMAL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autostart_command_launches_in_background() {
+        let cmd = autostart_command(Path::new(r"C:\Users\alice\AppData\Local\Programs\Livepaper\livepaper.exe"));
+        assert_eq!(cmd, "\"C:\\Users\\alice\\AppData\\Local\\Programs\\Livepaper\\livepaper.exe\" --background");
     }
 }

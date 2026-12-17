@@ -10,7 +10,7 @@ use super::monitors::AdapterId;
 use super::presenter::{PresentResult, Presenter};
 use crate::ui_model::PauseReasons;
 use livepaper_core::config::FitMode;
-use livepaper_core::frame_clock::{FrameClock, FrameDecision, loop_span};
+use livepaper_core::frame_clock::{FrameClock, FrameDecision, MAX_HOLD_US, seam_duration_us};
 use livepaper_core::media::MfRuntime;
 use std::collections::{HashMap, HashSet};
 use std::os::windows::io::AsRawHandle;
@@ -100,10 +100,8 @@ impl PlaybackHandle {
     pub fn quit_and_join(mut self, timeout: Duration) -> bool {
         self.send(PlaybackCmd::Quit);
         let ok = self.done.recv_timeout(timeout).is_ok();
-        if let Some(t) = self.thread.take() {
-            if ok {
-                let _ = t.join();
-            }
+        if ok && let Some(t) = self.thread.take() {
+            let _ = t.join();
         }
         ok
     }
@@ -168,10 +166,15 @@ struct Dec {
     next: Option<DecodedFrame>,
     /// `next` belongs to the following loop.
     next_wraps: bool,
-    /// Length of one loop, learned at the first end of stream.
-    loop_len: i64,
-    /// Timestamp of this loop's first frame.
-    loop_first_pts: Option<i64>,
+    /// Last frame's PTS and clamped hold duration across the pending loop seam.
+    seam_prev_pts: i64,
+    seam_dur_us: i64,
+    /// Previous frame PTS in the current loop, for tracking typical frame spacing.
+    prev_pts_us: Option<i64>,
+    /// Observed typical frame interval (µs), used to clamp bogus audio/edit-list EOF tails.
+    typical_step_us: Option<i64>,
+    /// Whether the clock has been anchored to the very first decoded frame's PTS.
+    anchored: bool,
     frames_this_loop: u64,
     loop_no: u32,
     /// A one-frame video that has been shown: nothing more to do.
@@ -408,8 +411,11 @@ impl State {
                             cur: None,
                             next: None,
                             next_wraps: false,
-                            loop_len: 0,
-                            loop_first_pts: None,
+                            seam_prev_pts: 0,
+                            seam_dur_us: 0,
+                            prev_pts_us: None,
+                            typical_step_us: None,
+                            anchored: false,
                             frames_this_loop: 0,
                             loop_no: 0,
                             is_static: false,
@@ -472,6 +478,9 @@ impl State {
             let any_active = self.mons.values().any(|m| &m.file == file && !m.paused());
             if any_active && d.clock.is_paused() {
                 d.clock.resume(now);
+                if let Some(cur) = d.cur.as_ref() {
+                    d.clock.resync_after_resume(now, cur.pts_us);
+                }
             } else if !any_active && !d.clock.is_paused() {
                 d.clock.pause(now);
             }
@@ -528,8 +537,12 @@ impl State {
                 }
             }
             let cur_pts = d.cur.as_ref().unwrap().pts_us;
-            let next_pts = d.next.as_ref().map(|n| n.pts_us + if d.next_wraps { d.loop_len } else { 0 });
+            let next_pts = d.next.as_ref().map(|n| if d.next_wraps { d.seam_prev_pts + d.seam_dur_us } else { n.pts_us });
             let now = now_us(start);
+            if !d.anchored {
+                d.clock.anchor(now, cur_pts);
+                d.anchored = true;
+            }
             d.clock.resync(now, cur_pts);
             match d.clock.decide(now, cur_pts, next_pts) {
                 FrameDecision::WaitUntil(t) => return Some(t),
@@ -597,13 +610,24 @@ impl From<windows::core::Error> for ReadAhead {
     }
 }
 
+/// Ignore sub-4 ms PTS deltas (> 250 fps) from edit-list rounding when tracking typical frame spacing.
+const MIN_STEP_US: i64 = 4_000;
+
 impl Dec {
     fn read(&mut self) -> windows::core::Result<Option<DecodedFrame>> {
         let f = self.decoder.next()?;
         if let Some(f) = &f {
-            if self.frames_this_loop == 0 {
-                self.loop_first_pts = Some(f.pts_us);
+            if let Some(prev) = self.prev_pts_us {
+                let delta = f.pts_us.saturating_sub(prev);
+                if (MIN_STEP_US..=MAX_HOLD_US).contains(&delta) {
+                    self.typical_step_us = Some(match self.typical_step_us {
+                        None => delta,
+                        Some(step) if delta <= step.saturating_mul(4) => (step * 3 + delta) / 4,
+                        Some(step) => step,
+                    });
+                }
             }
+            self.prev_pts_us = Some(f.pts_us);
             self.frames_this_loop += 1;
         }
         Ok(f)
@@ -616,9 +640,15 @@ impl Dec {
             self.next = Some(f);
             return Ok(());
         }
-        // End of stream.
-        let last = self.cur.as_ref().map(|c| c.pts_us + c.duration_us.max(1)).unwrap_or(0);
-        self.loop_len = loop_span(self.loop_first_pts, last, self.decoder.duration_us());
+        // End of stream: record the last frame's PTS and clamped hold duration so
+        // wrapping never stalls on padded audio tails or shifted rewind timestamps.
+        if let Some(c) = self.cur.as_ref() {
+            self.seam_prev_pts = c.pts_us;
+            self.seam_dur_us = seam_duration_us(c.duration_us, self.typical_step_us);
+        } else {
+            self.seam_prev_pts = 0;
+            self.seam_dur_us = seam_duration_us(0, self.typical_step_us);
+        }
         if self.frames_this_loop <= 1 && self.loop_no == 0 {
             self.is_static = true;
             return Ok(());
@@ -627,6 +657,7 @@ impl Dec {
             return Err(ReadAhead::CantRewind);
         }
         self.frames_this_loop = 0;
+        self.prev_pts_us = None;
         self.next = self.read()?;
         if self.next.is_none() {
             // The seek "worked" but nothing came out: open the file again rather
@@ -642,6 +673,7 @@ impl Dec {
     fn continue_with(&mut self, decoder: Decoder) -> windows::core::Result<()> {
         self.decoder = decoder;
         self.frames_this_loop = 0;
+        self.prev_pts_us = None;
         self.next = self.read()?;
         self.next_wraps = self.next.is_some();
         if self.next.is_none() {
@@ -654,7 +686,9 @@ impl Dec {
     fn advance(&mut self) {
         self.cur = self.next.take();
         if self.next_wraps {
-            self.clock.wrap(self.loop_len);
+            if let Some(next_first) = self.cur.as_ref() {
+                self.clock.wrap_to_seam(self.seam_prev_pts, self.seam_dur_us, next_first.pts_us);
+            }
             self.loop_no += 1;
             self.next_wraps = false;
         }

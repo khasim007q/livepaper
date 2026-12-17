@@ -41,6 +41,19 @@ The full measurements are in [docs/verification-2026-12.md](docs/verification-20
 
 ## Install
 
+### Windows installer (recommended)
+
+Download `Livepaper-Setup-<version>.exe` from the [GitHub Releases](https://github.com/khasim007q/livepaper/releases) page and run it.
+
+- Installs for the current user to `%LOCALAPPDATA%\Programs\Livepaper` (no administrator prompt).
+- No Visual C++ Redistributable or other runtime is needed.
+- Creates Start Menu and optional Desktop shortcuts, optionally enables **Start with Windows**, and registers in Windows **Installed Apps** for clean removal.
+- Checks GitHub Releases automatically for updates and applies them silently on restart (can be turned off in Settings).
+
+A portable zip (`Livepaper-<version>-windows-x64.zip`) with `livepaper.exe` and `livepaper-analyze.exe` is also attached to each release. Automatic updates are enabled by default and upgrade via the standard installer (or can be turned off in Settings).
+
+### Build from source
+
 You need Windows 11, Rust 1.87 or newer and the MSVC build tools. In the project folder, run:
 
 ```powershell
@@ -216,6 +229,9 @@ crates/
                       the telemetry format, Media Foundation helpers, the icon
   livepaper-analyze/  the analyzer (livepaper-analyze.exe)
 docs/                 design, plans, build decisions, verification, optimization report
+installer/            Inno Setup per-user Windows installer (livepaper.iss)
+scripts/              PE import portability checker (check-pe-imports.ps1)
+.github/workflows/    automated Windows release pipeline (release.yml)
 install.ps1           build and install for the current user
 ```
 
@@ -227,6 +243,7 @@ Platform code lives in `platform::windows`, so a Linux version could be added la
 |---|---|
 | Settings and wallpaper history | `%APPDATA%\Livepaper\config.toml` |
 | Converted GIFs and preview clips | `%LOCALAPPDATA%\Livepaper\cache` |
+| Staged auto-updates | `%LOCALAPPDATA%\Livepaper\updates` |
 | Telemetry recordings | `%LOCALAPPDATA%\Livepaper\telemetry` |
 
 ## Development

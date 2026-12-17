@@ -1,9 +1,13 @@
-//! Command-line switches for `livepaper.exe`. With none it runs the tray app.
+//! Command-line switches for `livepaper.exe`.
+//!
+//! - No arguments: launch Livepaper and open the Manager window.
+//! - `--background`: launch quietly in the system tray (used by Windows startup).
+//! - `--autostart on|off`: configure "Start with Windows" and exit (used by the installer).
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Cli {
-    /// Run the tray app.
-    Run,
+    /// Run Livepaper (`background = false` opens the Manager window; `true` starts in the tray).
+    Run { background: bool },
     /// `--autostart on|off`: set "Start with Windows", then exit (used by the installer).
     Autostart(bool),
 }
@@ -11,7 +15,8 @@ pub enum Cli {
 /// Parses the arguments after the program name.
 pub fn parse(args: &[String]) -> Result<Cli, String> {
     match args {
-        [] => Ok(Cli::Run),
+        [] => Ok(Cli::Run { background: false }),
+        [flag] if flag == "--background" => Ok(Cli::Run { background: true }),
         [flag, value] if flag == "--autostart" => match value.to_ascii_lowercase().as_str() {
             "on" => Ok(Cli::Autostart(true)),
             "off" => Ok(Cli::Autostart(false)),
@@ -30,8 +35,13 @@ mod tests {
     }
 
     #[test]
-    fn no_args_runs_the_app() {
-        assert_eq!(parse(&args(&[])), Ok(Cli::Run));
+    fn no_args_runs_in_foreground() {
+        assert_eq!(parse(&args(&[])), Ok(Cli::Run { background: false }));
+    }
+
+    #[test]
+    fn background_flag_runs_in_background() {
+        assert_eq!(parse(&args(&["--background"])), Ok(Cli::Run { background: true }));
     }
 
     #[test]
@@ -46,5 +56,6 @@ mod tests {
         assert!(parse(&args(&["--autostart", "maybe"])).is_err());
         assert!(parse(&args(&["--frobnicate"])).is_err());
         assert!(parse(&args(&["--autostart", "on", "extra"])).is_err());
+        assert!(parse(&args(&["--background", "extra"])).is_err());
     }
 }

@@ -11,6 +11,37 @@ pub const MAX_HOLD_US: i64 = 5_000_000;
 pub const MAX_LATE_US: i64 = 1_000_000;
 /// Shortest loop: one frame at 30 fps.
 pub const MIN_LOOP_US: i64 = 33_333;
+/// Maximum plausible final-frame tail duration when typical frame spacing is unknown.
+pub const MAX_UNBOUNDED_TAIL_US: i64 = 250_000;
+/// Maximum hold allowed immediately after resuming from pause before re-anchoring to now.
+pub const MAX_RESUME_HOLD_US: i64 = 250_000;
+
+/// Duration to hold the final frame before wrapping to loop N+1.
+///
+/// MP4 files with a longer audio track or edit-list padding often report a huge
+/// sample duration (several seconds) on the last video frame. When `typical_step_us`
+/// is known from normal frames in the loop, an outlier tail (> 3x the typical step
+/// and > 250 ms) is clamped back to the typical step so looping never stalls.
+pub fn seam_duration_us(reported_last_dur_us: i64, typical_step_us: Option<i64>) -> i64 {
+    match typical_step_us.filter(|&s| s > 0) {
+        Some(step) => {
+            let fallback = step.clamp(MIN_LOOP_US / 4, MAX_HOLD_US);
+            if reported_last_dur_us <= 0 {
+                fallback
+            } else {
+                let outlier_cap = step.saturating_mul(3).clamp(MAX_UNBOUNDED_TAIL_US, MAX_HOLD_US);
+                if reported_last_dur_us > outlier_cap { fallback } else { reported_last_dur_us.max(1) }
+            }
+        }
+        None => {
+            if reported_last_dur_us > 0 {
+                reported_last_dur_us.min(MAX_UNBOUNDED_TAIL_US)
+            } else {
+                MIN_LOOP_US
+            }
+        }
+    }
+}
 
 /// Length of one loop: from the first frame's timestamp to the end of the last frame.
 /// Files saved from web players often start at a non-zero timestamp, so the end
@@ -67,9 +98,9 @@ impl FrameClock {
     /// back means dropping frames without showing any, and a jump forward means a
     /// frozen picture until the far-off time. Returns true if it re-anchored.
     pub fn resync(&mut self, now_us: i64, pts_us: i64) -> bool {
-        let early = self.due_us(pts_us) - now_us;
-        if early > MAX_HOLD_US || -early > MAX_LATE_US {
-            self.base_us = now_us - pts_us;
+        let early = self.due_us(pts_us).saturating_sub(now_us);
+        if !(-MAX_LATE_US..=MAX_HOLD_US).contains(&early) {
+            self.base_us = now_us.saturating_sub(pts_us);
             return true;
         }
         false
@@ -77,6 +108,19 @@ impl FrameClock {
 
     pub fn wrap(&mut self, duration_us: i64) {
         self.base_us += duration_us;
+    }
+
+    /// Anchors the clock so that `pts_us` is due at exactly `due_us`.
+    pub fn anchor(&mut self, due_us: i64, pts_us: i64) {
+        self.base_us = due_us - pts_us;
+    }
+
+    /// Wraps seamlessly from the last frame (`prev_pts_us`) held for `seam_dur_us`
+    /// onto the next loop's first frame (`next_first_pts_us`), regardless of whether
+    /// rewinding shifted the starting timestamp.
+    pub fn wrap_to_seam(&mut self, prev_pts_us: i64, seam_dur_us: i64, next_first_pts_us: i64) {
+        let next_due = self.due_us(prev_pts_us).saturating_add(seam_dur_us.max(1));
+        self.base_us = next_due.saturating_sub(next_first_pts_us);
     }
 
     pub fn pause(&mut self, now_us: i64) {
@@ -90,6 +134,16 @@ impl FrameClock {
         if let Some(at) = self.paused_at.take() {
             self.base_us += now_us - at;
         }
+    }
+
+    /// After resuming from pause, if the current frame would still sit idle far in
+    /// the future (e.g. a timestamp gap), re-anchor it to `now_us` so playback moves.
+    pub fn resync_after_resume(&mut self, now_us: i64, pts_us: i64) -> bool {
+        if self.due_us(pts_us).saturating_sub(now_us) > MAX_RESUME_HOLD_US {
+            self.base_us = now_us.saturating_sub(pts_us);
+            return true;
+        }
+        false
     }
 
     pub fn is_paused(&self) -> bool {
@@ -166,5 +220,45 @@ mod tests {
         c.pause(300);
         c.resume(1_100);
         assert_eq!(c.due_us(0), 1_000);
+    }
+
+    #[test]
+    fn seam_duration_clamps_padded_audio_tail_but_keeps_slow_slideshows() {
+        // 30 fps clip with a 3.5 s audio-padded last frame clamps back to ~33.3 ms.
+        assert_eq!(seam_duration_us(3_500_000, Some(33_333)), 33_333);
+        // Normal 30 fps last frame is kept intact.
+        assert_eq!(seam_duration_us(33_333, Some(33_333)), 33_333);
+        // Zero/missing last frame duration falls back to typical step.
+        assert_eq!(seam_duration_us(0, Some(16_667)), 16_667);
+        // Genuine slow slideshow (1.5 s per frame) keeps its normal 1.5 s hold.
+        assert_eq!(seam_duration_us(1_500_000, Some(1_500_000)), 1_500_000);
+        // Unknown typical step caps excessive tail to MAX_UNBOUNDED_TAIL_US.
+        assert_eq!(seam_duration_us(4_000_000, None), MAX_UNBOUNDED_TAIL_US);
+    }
+
+    #[test]
+    fn wrap_to_seam_handles_shifted_rewind_first_pts() {
+        let mut c = FrameClock::new(1_000_000);
+        // Last frame of loop 0 was at pts = 9_966_667 (due at 10_966_667), seam step 33_333.
+        // After rewind, loop 1 starts at a shifted pts = 1_500_000 (edit-list offset).
+        c.wrap_to_seam(9_966_667, 33_333, 1_500_000);
+        // Next frame must be due immediately at 11_000_000, with zero 1.5 s stall.
+        assert_eq!(c.due_us(1_500_000), 11_000_000);
+    }
+
+    #[test]
+    fn anchor_and_resync_after_resume_eliminate_stale_holds() {
+        let mut c = FrameClock::new(1_000_000);
+        // Video starting at non-zero pts (2 s) anchors cleanly to now.
+        c.anchor(1_000_000, 2_000_000);
+        assert_eq!(c.due_us(2_000_000), 1_000_000);
+
+        // If a frame was somehow stuck 3 s ahead, pausing and resuming re-anchors it.
+        c.pause(1_000_000);
+        c.resume(1_500_000);
+        assert!(c.resync_after_resume(1_500_000, 5_000_000));
+        assert_eq!(c.due_us(5_000_000), 1_500_000);
+        // Normal frame due 33 ms ahead is left untouched.
+        assert!(!c.resync_after_resume(1_500_000, 5_033_333));
     }
 }

@@ -176,8 +176,10 @@ mod mf {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[cfg(windows)]
     use livepaper_core::media::{MfRuntime, testutil::make_test_video};
 
+    #[cfg(windows)]
     pub(crate) fn test_dir() -> std::path::PathBuf {
         use std::sync::atomic::{AtomicU32, Ordering};
         static N: AtomicU32 = AtomicU32::new(0);
@@ -187,6 +189,7 @@ pub(crate) mod tests {
         d
     }
 
+    #[cfg(windows)]
     #[test]
     fn profile_fixture() {
         let _mf = MfRuntime::start().unwrap();
@@ -221,6 +224,7 @@ pub(crate) mod tests {
         assert_eq!(scene_score(&black, &[]), 0.0);
     }
 
+    #[cfg(windows)]
     #[test]
     fn missing_file_is_an_error() {
         let _mf = MfRuntime::start().unwrap();

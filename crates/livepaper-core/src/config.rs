@@ -26,7 +26,11 @@ pub struct MonitorConfig {
     pub fit: FitMode,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub paused: bool,
@@ -34,6 +38,10 @@ pub struct Config {
     pub autostart: bool,
     #[serde(default)]
     pub first_run_done: bool,
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
+    #[serde(default)]
+    pub last_update_check: i64,
     #[serde(default, rename = "monitor")]
     pub monitors: Vec<MonitorConfig>,
     /// Wallpapers chosen before, most recent first.
@@ -46,6 +54,22 @@ pub struct Config {
     pub ui: UiPrefs,
 }
 
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            paused: false,
+            autostart: false,
+            first_run_done: false,
+            auto_update: true,
+            last_update_check: 0,
+            monitors: Vec::new(),
+            recent: Vec::new(),
+            recent_seeded: false,
+            ui: UiPrefs::default(),
+        }
+    }
+}
+
 /// Remembered window choices.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiPrefs {
@@ -53,22 +77,43 @@ pub struct UiPrefs {
     pub history_view: HistoryView,
 }
 
+fn move_corrupt_aside(path: &Path) {
+    let mut bad = path.as_os_str().to_owned();
+    bad.push(".bad");
+    let _ = std::fs::rename(path, PathBuf::from(bad));
+}
+
 impl Config {
-    /// Loads settings. A missing file gives defaults; an unreadable one is
-    /// renamed to `config.toml.bad` and defaults are used.
-    pub fn load(path: &Path) -> Config {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return Config::default();
+    /// Loads settings and reports whether the config path is safe to overwrite.
+    ///
+    /// - Missing file (`NotFound`) → `(Config::default(), true)`.
+    /// - Transient I/O, permission, or file-sharing error → `(Config::default(), false)`
+    ///   without renaming or clobbering the existing file.
+    /// - Invalid UTF-8 or malformed TOML → renames the file to `.bad` and returns
+    ///   `(Config::default(), true)`.
+    pub fn load_checked(path: &Path) -> (Config, bool) {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return (Config::default(), true),
+            Err(_) => return (Config::default(), false),
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            move_corrupt_aside(path);
+            return (Config::default(), true);
         };
         match toml::from_str(&text) {
-            Ok(c) => c,
+            Ok(c) => (c, true),
             Err(_) => {
-                let mut bad = path.as_os_str().to_owned();
-                bad.push(".bad");
-                let _ = std::fs::rename(path, PathBuf::from(bad));
-                Config::default()
+                move_corrupt_aside(path);
+                (Config::default(), true)
             }
         }
+    }
+
+    /// Loads settings. A missing file gives defaults; a corrupt one is
+    /// renamed to `config.toml.bad` and defaults are used.
+    pub fn load(path: &Path) -> Config {
+        Self::load_checked(path).0
     }
 
     /// Writes atomically: a temp file is written, then renamed over the target.
@@ -170,13 +215,15 @@ pub(crate) mod tests {
         use crate::history::{HistoryView, RecentEntry};
         let dir = tempdir_in_target();
         let p = dir.join("config.toml");
-        let mut c = Config::default();
-        c.recent = vec![
-            RecentEntry { file: r"C:\g\x.gif".into(), last_used: 5, plays: Some(r"C:\cache\h.mp4".into()), size: Some((800, 450)) },
-            RecentEntry { file: r"C:\vids\café.mp4".into(), last_used: 3, plays: None, size: None },
-        ];
-        c.recent_seeded = true;
-        c.ui.history_view = HistoryView::List;
+        let c = Config {
+            recent: vec![
+                RecentEntry { file: r"C:\g\x.gif".into(), last_used: 5, plays: Some(r"C:\cache\h.mp4".into()), size: Some((800, 450)) },
+                RecentEntry { file: r"C:\vids\café.mp4".into(), last_used: 3, plays: None, size: None },
+            ],
+            recent_seeded: true,
+            ui: UiPrefs { history_view: HistoryView::List },
+            ..Default::default()
+        };
         c.save(&p).unwrap();
         assert_eq!(Config::load(&p), c);
     }
@@ -216,5 +263,93 @@ pub(crate) mod tests {
         assert_eq!(c.monitors.len(), 2);
         c.monitor_entry("A");
         assert_eq!(c.monitors.len(), 2);
+    }
+
+    #[test]
+    fn auto_update_defaults_true_on_default_and_old_config() {
+        assert!(Config::default().auto_update);
+        assert_eq!(Config::default().last_update_check, 0);
+
+        let dir = tempdir_in_target();
+        let p = dir.join("config.toml");
+        std::fs::write(&p, "paused = false\nautostart = true\n").unwrap();
+        let (c, writable) = Config::load_checked(&p);
+        assert!(writable);
+        assert!(c.autostart);
+        assert!(c.auto_update, "old configs without auto_update must default to true");
+        assert_eq!(c.last_update_check, 0);
+    }
+
+    #[test]
+    fn update_fields_roundtrip() {
+        let dir = tempdir_in_target();
+        let p = dir.join("config.toml");
+        let c = Config {
+            auto_update: false,
+            last_update_check: 1_765_000_123,
+            ..Default::default()
+        };
+        c.save(&p).unwrap();
+
+        let (back, writable) = Config::load_checked(&p);
+        assert!(writable);
+        assert!(!back.auto_update);
+        assert_eq!(back.last_update_check, 1_765_000_123);
+        assert_eq!(back, c);
+    }
+
+    #[test]
+    fn load_checked_missing_file_is_writable() {
+        let dir = tempdir_in_target();
+        let p = dir.join("does-not-exist.toml");
+        let (c, writable) = Config::load_checked(&p);
+        assert_eq!(c, Config::default());
+        assert!(writable);
+    }
+
+    #[test]
+    fn load_checked_invalid_utf8_renames_to_bad_and_is_writable() {
+        let dir = tempdir_in_target();
+        let p = dir.join("config.toml");
+        std::fs::write(&p, [0xFFu8, 0xFE, 0x00, 0x80]).unwrap();
+        let (c, writable) = Config::load_checked(&p);
+        assert_eq!(c, Config::default());
+        assert!(writable);
+        assert!(!p.exists());
+        assert!(dir.join("config.toml.bad").exists());
+    }
+
+    #[test]
+    fn load_checked_corrupt_toml_renames_to_bad_and_is_writable() {
+        let dir = tempdir_in_target();
+        let p = dir.join("config.toml");
+        std::fs::write(&p, "[[[not valid").unwrap();
+        let (c, writable) = Config::load_checked(&p);
+        assert_eq!(c, Config::default());
+        assert!(writable);
+        assert!(!p.exists());
+        assert!(dir.join("config.toml.bad").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn load_checked_locked_file_is_not_writable_and_preserved() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempdir_in_target();
+        let p = dir.join("config.toml");
+        std::fs::write(&p, "paused = true\n").unwrap();
+
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&p)
+            .unwrap();
+
+        let (c, writable) = Config::load_checked(&p);
+        assert_eq!(c, Config::default());
+        assert!(!writable, "transient sharing violation must not mark config writable");
+        assert!(p.exists(), "locked config must not be renamed away");
+        assert!(!dir.join("config.toml.bad").exists());
     }
 }

@@ -83,6 +83,7 @@ pub fn monitor_label(m: &MonitorView) -> String {
 /// Tray menu commands. `u32` values are monitor numbers as shown in the menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuCmd {
+    OpenWindow,
     ChooseFile(u32),
     SetFit(u32, FitMode),
     Clear(u32),
@@ -93,6 +94,8 @@ pub enum MenuCmd {
     RecordStop,
     OpenTelemetryFolder,
     ToggleAutostart,
+    CheckForUpdates,
+    ApplyUpdate,
     Quit,
 }
 
@@ -127,8 +130,16 @@ impl MenuItem {
 }
 
 /// The tray menu for the monitors that are active right now.
-pub fn build_menu(monitors: &[MonitorView], paused: bool, recording: Option<RecordMode>, autostart: bool) -> Vec<MenuItem> {
+pub fn build_menu(
+    monitors: &[MonitorView],
+    paused: bool,
+    recording: Option<RecordMode>,
+    autostart: bool,
+    update_ready: Option<&str>,
+) -> Vec<MenuItem> {
     let mut menu = Vec::new();
+    menu.push(MenuItem::item("Open Livepaper", MenuCmd::OpenWindow));
+    menu.push(MenuItem::separator());
     for m in monitors {
         let n = m.number;
         menu.push(MenuItem::submenu(
@@ -162,6 +173,11 @@ pub fn build_menu(monitors: &[MonitorView], paused: bool, recording: Option<Reco
     menu.push(MenuItem::submenu("Record telemetry".into(), rec));
     menu.push(MenuItem::item("Open telemetry folder", MenuCmd::OpenTelemetryFolder));
     menu.push(MenuItem::item("Start with Windows", MenuCmd::ToggleAutostart).checked(autostart));
+    if let Some(ver) = update_ready {
+        menu.push(MenuItem::item(&format!("Restart to update (v{ver})"), MenuCmd::ApplyUpdate));
+    } else {
+        menu.push(MenuItem::item("Check for updates", MenuCmd::CheckForUpdates));
+    }
     menu.push(MenuItem::separator());
     menu.push(MenuItem::item("Quit", MenuCmd::Quit));
     menu
@@ -244,6 +260,49 @@ fn truncate_utf16(s: String, max: usize) -> String {
     out
 }
 
+/// Concise status line for the Manager window toolbar (for a single monitor or all monitors).
+pub fn status_summary(monitors: &[MonitorView], target_monitor: Option<u32>, paused: bool) -> String {
+    let selected: Vec<&MonitorView> = match target_monitor {
+        Some(n) => monitors.iter().filter(|m| m.number == n).collect(),
+        None => monitors.iter().collect(),
+    };
+    let with_file: Vec<&MonitorView> = selected.into_iter().filter(|m| m.status != MonitorStatus::Empty).collect();
+    if with_file.is_empty() {
+        return "No wallpaper set".to_owned();
+    }
+    if paused {
+        return "Paused".to_owned();
+    }
+    if with_file.len() == 1 {
+        return match with_file[0].status {
+            MonitorStatus::Empty => "No wallpaper set".to_owned(),
+            MonitorStatus::Playing(DecodePath::Hardware) => "Playing (Hardware GPU)".to_owned(),
+            MonitorStatus::Playing(DecodePath::Software) => "Playing (Software CPU)".to_owned(),
+            MonitorStatus::Playing(DecodePath::Warp) => "Playing (WARP Software)".to_owned(),
+            MonitorStatus::Paused(r) => match top_reason(r) {
+                Some(Some(name)) => format!("Paused ({name})"),
+                _ => "Paused".to_owned(),
+            },
+        };
+    }
+    let playing = with_file.iter().filter(|m| matches!(m.status, MonitorStatus::Playing(_))).count();
+    if playing == 0 {
+        let reasons: Vec<Option<Option<&str>>> = with_file
+            .iter()
+            .map(|m| match m.status {
+                MonitorStatus::Paused(r) => top_reason(r),
+                _ => None,
+            })
+            .collect();
+        match reasons[0] {
+            Some(Some(name)) if reasons.iter().all(|r| *r == reasons[0]) => format!("Paused ({name})"),
+            _ => "Paused".to_owned(),
+        }
+    } else {
+        format!("Playing on {playing} monitor{}", if playing == 1 { "" } else { "s" })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,36 +330,68 @@ mod tests {
     fn labels_match_copy() {
         assert_eq!(monitor_label(&view(1, 2560, 1440, true, MonitorStatus::Empty)), "Monitor 1 — 2560×1440 (primary)");
         assert_eq!(monitor_label(&view(2, 1920, 1080, false, MonitorStatus::Empty)), "Monitor 2 — 1920×1080");
-        let menu = build_menu(&[playing(1)], false, None, true);
+        let menu = build_menu(&[playing(1)], false, None, true, None);
+        assert_eq!(menu[0].label, "Open Livepaper");
+        assert_eq!(menu[0].cmd, Some(MenuCmd::OpenWindow));
+        assert!(menu[1].separator);
+
         let l = labels(&menu);
-        for want in ["Choose wallpaper…", "Fill", "Fit", "Clear", "Pause", "Record telemetry", "All monitors", "Stop", "Open telemetry folder", "Start with Windows", "Quit"] {
+        for want in [
+            "Open Livepaper",
+            "Choose wallpaper…",
+            "Fill",
+            "Fit",
+            "Clear",
+            "Pause",
+            "Record telemetry",
+            "All monitors",
+            "Stop",
+            "Open telemetry folder",
+            "Start with Windows",
+            "Check for updates",
+            "Quit",
+        ] {
             assert!(l.iter().any(|x| x == want), "missing {want}: {l:?}");
         }
         assert!(!l.iter().any(|x| x == "Choose file…"), "old label still there: {l:?}");
         let auto = menu.iter().find(|i| i.label == "Start with Windows").unwrap();
         assert!(auto.checked);
-        let paused = build_menu(&[playing(1)], true, None, false);
+        let check_upd = menu.iter().find(|i| i.label == "Check for updates").unwrap();
+        assert_eq!(check_upd.cmd, Some(MenuCmd::CheckForUpdates));
+
+        let paused = build_menu(&[playing(1)], true, None, false, None);
         assert!(labels(&paused).iter().any(|x| x == "Resume"));
+
         // Fill is checked for a Fill monitor; Stop is disabled when not recording.
-        let mon = &menu[0];
+        let mon = &menu[2];
         assert!(mon.children.iter().find(|c| c.label == "Fill").unwrap().checked);
         let rec = menu.iter().find(|i| i.label == "Record telemetry").unwrap();
         assert!(!rec.children.iter().find(|c| c.label == "Stop").unwrap().enabled);
-        let rec_on = build_menu(&[playing(1)], false, Some(RecordMode::All), false);
+        let rec_on = build_menu(&[playing(1)], false, Some(RecordMode::All), false, None);
         let rec = rec_on.iter().find(|i| i.label == "Record telemetry").unwrap();
         assert!(rec.children.iter().find(|c| c.label == "Stop").unwrap().enabled);
     }
 
     #[test]
+    fn menu_shows_restart_to_update_when_staged() {
+        let menu = build_menu(&[playing(1)], false, None, false, Some("0.3.0"));
+        let l = labels(&menu);
+        assert!(l.iter().any(|x| x == "Restart to update (v0.3.0)"), "{l:?}");
+        assert!(!l.iter().any(|x| x == "Check for updates"), "{l:?}");
+        let apply = menu.iter().find(|i| i.label == "Restart to update (v0.3.0)").unwrap();
+        assert_eq!(apply.cmd, Some(MenuCmd::ApplyUpdate));
+    }
+
+    #[test]
     fn single_monitor_menu_hides_multi_items() {
-        let l = labels(&build_menu(&[playing(1)], false, None, false));
+        let l = labels(&build_menu(&[playing(1)], false, None, false, None));
         assert!(!l.iter().any(|x| x == "Same file on all monitors…"));
         assert!(!l.iter().any(|x| x == "Monitor 1 only"));
     }
 
     #[test]
     fn two_monitor_menu_has_record_only_items() {
-        let menu = build_menu(&[playing(1), playing(2)], false, None, false);
+        let menu = build_menu(&[playing(1), playing(2)], false, None, false, None);
         let l = labels(&menu);
         assert!(l.iter().any(|x| x == "Same file on all monitors…"));
         let rec = menu.iter().find(|i| i.label == "Record telemetry").unwrap();
@@ -308,6 +399,21 @@ mod tests {
         let only2 = rec.children.iter().find(|c| c.label == "Monitor 2 only").unwrap();
         assert_eq!(only1.cmd, Some(MenuCmd::RecordOnly(1)));
         assert_eq!(only2.cmd, Some(MenuCmd::RecordOnly(2)));
+    }
+
+    #[test]
+    fn status_summary_covers_states() {
+        let m1 = playing(1);
+        let m2_sw = view(2, 1920, 1080, false, MonitorStatus::Playing(DecodePath::Software));
+        let m2_paused = view(2, 1920, 1080, false, MonitorStatus::Paused(PauseReasons::FULLSCREEN_APP));
+        let m1_empty = view(1, 1920, 1080, true, MonitorStatus::Empty);
+
+        assert_eq!(status_summary(&[m1_empty], Some(1), false), "No wallpaper set");
+        assert_eq!(status_summary(std::slice::from_ref(&m1), Some(1), false), "Playing (Hardware GPU)");
+        assert_eq!(status_summary(std::slice::from_ref(&m1), Some(1), true), "Paused");
+        assert_eq!(status_summary(&[m2_sw], Some(2), false), "Playing (Software CPU)");
+        assert_eq!(status_summary(&[m2_paused], Some(2), false), "Paused (fullscreen app)");
+        assert_eq!(status_summary(&[m1, playing(2)], None, false), "Playing on 2 monitors");
     }
 
     #[test]

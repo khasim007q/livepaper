@@ -1,30 +1,32 @@
 //! The tray app: owns the config, the desktop windows and the playback threads,
-//! and turns tray commands into changes.
+//! and turns tray / Manager window commands into changes.
 //!
 //! All of this runs on the UI thread. Modal loops (the tray menu, the file
 //! picker) run with no app state borrowed, so messages that arrive meanwhile
 //! are handled normally.
 
 use crate::platform::windows::decoder::DecodePath;
-use crate::platform::windows::history_window::{self, ItemView, Target, WindowEvent};
-use crate::platform::windows::preview;
 use crate::platform::windows::events::*;
+use crate::platform::windows::history_window::{self, ItemView, ManagerSnapshot, Target, WindowEvent};
 use crate::platform::windows::monitors::{self, AdapterId, MonitorInfo};
 use crate::platform::windows::playback::{self, Assignment, PlaybackCmd, PlaybackEvent, PlaybackHandle, SendHwnd, StatsTable};
+use crate::platform::windows::preview;
 use crate::platform::windows::telemetry::Recorder;
 use crate::platform::windows::tray::{self, Tray};
+use crate::platform::windows::updater;
 use crate::platform::windows::visibility::{self, Visibility};
 use crate::platform::windows::{desktop, gif, shell};
 use crate::reconcile::{ThreadAction, diff_threads, needs_rebuild, plan_assignments};
 use crate::ui_model::{self, MenuCmd, MonitorStatus, MonitorView, PauseReasons};
 use livepaper_core::config::{Config, FitMode};
+use livepaper_core::geometry::Rect;
 use livepaper_core::history::{self, RecentEntry};
 use livepaper_core::paths;
 use livepaper_core::telemetry::RecordMode;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -54,6 +56,10 @@ const SETTLE_TRIM_MS: u32 = 5_000;
 const TIMER_SETTLE: usize = 4;
 /// Frames of the tray icon's play ↔ pause morph.
 const TIMER_ICON: usize = 5;
+/// Background auto-update check timer (30s after startup, then every 6 hours).
+const TIMER_UPDATE: usize = 6;
+const UPDATE_INITIAL_DELAY_MS: u32 = 30_000;
+const UPDATE_POLL_MS: u32 = 6 * 60 * 60 * 1000;
 
 /// Tray notifications (NOTIFYICON_VERSION_4): left click / keyboard select.
 const NIN_SELECT: u32 = WM_USER;
@@ -65,6 +71,9 @@ pub const CONVERTING_TEXT: &str = "Converting GIF to video… this happens once 
 
 pub fn cant_play_text(name: &str) -> String {
     format!("Can't play this file: {name}. Try an MP4 (H.264) video.")
+}
+pub fn missing_file_text(name: &str) -> String {
+    format!("Wallpaper file not found: {name}")
 }
 pub fn couldnt_convert_text(name: &str, error: &str) -> String {
     format!("Couldn't convert {name}: {error}")
@@ -81,7 +90,76 @@ fn is_gif(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"))
 }
 
-/// A preview made for the Previous wallpapers window.
+/// Combines independent session-lock and console-disconnect states into `PauseReasons::LOCKED`.
+fn apply_session_lock_state(locked: &mut bool, console_disconnected: &mut bool, ev: OsEvent) -> bool {
+    match ev {
+        OsEvent::Locked(on) => *locked = on,
+        OsEvent::ConsoleDisconnected(on) => *console_disconnected = on,
+        _ => {}
+    }
+    *locked || *console_disconnected
+}
+
+/// Combines independent Windows 11 energy-saver and legacy power-saving states into `PauseReasons::BATTERY_SAVER`.
+fn apply_battery_saver_state(energy_saver: &mut bool, power_saving: &mut bool, ev: OsEvent) -> bool {
+    match ev {
+        OsEvent::EnergySaver(on) => *energy_saver = on,
+        OsEvent::PowerSaving(on) => *power_saving = on,
+        _ => {}
+    }
+    *energy_saver || *power_saving
+}
+
+/// Applies one `UpdateOutcome` to the app's update UI & config fields.
+/// Returns `true` if `last_update_check` changed and config should be persisted.
+fn apply_update_outcome(
+    update_checking: &mut bool,
+    update_status_text: &mut String,
+    update_ready_version: &mut Option<String>,
+    last_update_check: &mut i64,
+    current_version: &str,
+    out: updater::UpdateOutcome,
+) -> bool {
+    match out.event {
+        updater::UpdateEvent::Checking => {
+            *update_checking = true;
+            *update_status_text = "Checking for updates…".to_owned();
+            false
+        }
+        updater::UpdateEvent::Downloading(ver) => {
+            *update_checking = true;
+            *update_status_text = format!("Downloading Livepaper v{ver}…");
+            false
+        }
+        updater::UpdateEvent::UpToDate => {
+            *update_checking = false;
+            *update_ready_version = None;
+            *update_status_text = format!("Version {current_version} — Up to date");
+            *last_update_check = out.checked_at;
+            true
+        }
+        updater::UpdateEvent::Ready { version } => {
+            *update_checking = false;
+            *update_status_text = format!("Update v{version} ready — restart to apply");
+            *update_ready_version = Some(version);
+            *last_update_check = out.checked_at;
+            true
+        }
+        updater::UpdateEvent::Failed(err) => {
+            *update_checking = false;
+            *update_status_text = if out.manual {
+                format!("Version {current_version} — Update check failed: {err}")
+            } else if let Some(ver) = update_ready_version.as_deref() {
+                format!("Update v{ver} ready — restart to apply")
+            } else {
+                format!("Version {current_version} — Up to date")
+            };
+            false
+        }
+    }
+}
+
+/// A preview made for the Manager window.
 struct PreviewDone {
     /// The history entry's file.
     file: PathBuf,
@@ -92,7 +170,7 @@ fn unix_now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-/// The monitor ids a pick in the Previous wallpapers window goes to.
+/// The monitor ids a pick or control action in the Manager window goes to.
 fn history_ids(target: &Target, monitors: &[MonitorInfo]) -> Vec<String> {
     monitors.iter().filter(|m| matches!(target, Target::All) || *target == Target::Monitor(m.number)).map(|m| m.id.clone()).collect()
 }
@@ -121,16 +199,22 @@ pub struct App {
     tray: Tray,
     cfg: Config,
     cfg_path: PathBuf,
+    /// False if `config.toml` hit a transient I/O/sharing error on load (never overwrite it).
+    cfg_writable: bool,
     host: Option<desktop::DesktopHost>,
     monitors: Vec<MonitorInfo>,
     /// Monitor id → (window, rect it was created for).
-    windows: HashMap<String, (HWND, livepaper_core::geometry::Rect)>,
+    windows: HashMap<String, (HWND, Rect)>,
     threads: HashMap<AdapterId, PlaybackHandle>,
     stats: StatsTable,
     /// Per-monitor pause reasons (covered, fullscreen app, telemetry isolation).
     reasons: HashMap<String, PauseReasons>,
     /// Pause reasons for every monitor (locked, display off, battery saver).
     global: PauseReasons,
+    locked: bool,
+    console_disconnected: bool,
+    energy_saver: bool,
+    power_saving: bool,
     display_off: bool,
     suspended: bool,
     /// What each monitor's thread was last told, so unchanged reasons aren't resent.
@@ -146,15 +230,21 @@ pub struct App {
     /// History entries waiting for a preview: (entry file, video to preview). One at a time.
     preview_queue: VecDeque<(PathBuf, PathBuf)>,
     preview_busy: bool,
+    update_tx: Sender<updater::UpdateOutcome>,
+    update_rx: Receiver<updater::UpdateOutcome>,
+    update_checking: bool,
+    update_status_text: String,
+    update_ready_version: Option<String>,
     /// Files that failed this session; not retried until chosen again.
     failed: HashSet<PathBuf>,
     /// Files already reported (missing / CPU decoding) this session.
     reported: HashSet<(PathBuf, &'static str)>,
     recorder: Option<Recorder>,
-    taskbar_created: u32,
     menu_closed_at: Option<Instant>,
     shut_down: bool,
 }
+
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -175,7 +265,9 @@ enum AppEvent {
     Playback,
     GifDone,
     PreviewDone,
+    UpdateEvent,
     TaskbarCreated,
+    Shutdown,
 }
 
 fn apply_event(a: &mut App, e: AppEvent) {
@@ -188,11 +280,13 @@ fn apply_event(a: &mut App, e: AppEvent) {
         AppEvent::Playback => a.on_playback_events(),
         AppEvent::GifDone => a.on_gif_done(),
         AppEvent::PreviewDone => a.on_preview_done(),
+        AppEvent::UpdateEvent => a.on_update_events(),
         AppEvent::TaskbarCreated => {
             // Explorer restarted: re-add the icon; its desktop windows are new too.
             a.tray.add();
             a.on_topology_changed();
         }
+        AppEvent::Shutdown => a.shutdown(),
     }
 }
 
@@ -226,18 +320,23 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 }
 
 /// Starts the app on the current thread and runs its message loop until Quit.
-pub fn run() -> windows::core::Result<()> {
+/// When `background` is false, opens the Main Manager window immediately.
+pub fn run(background: bool) -> windows::core::Result<()> {
+    TASKBAR_CREATED.store(taskbar_created_msg(), Ordering::Relaxed);
     let hwnd = create_hidden_window(Some(wndproc))?;
     desktop::set_lost_notify(hwnd);
     let tray = Tray::new(hwnd)?;
     let (gif_tx, gif_rx) = channel();
     let (preview_tx, preview_rx) = channel();
+    let (update_tx, update_rx) = channel();
     let cfg_path = paths::config_path();
+    let (cfg, cfg_writable) = Config::load_checked(&cfg_path);
     let app = App {
         hwnd,
         tray,
-        cfg: Config::load(&cfg_path),
+        cfg,
         cfg_path,
+        cfg_writable,
         host: None,
         monitors: Vec::new(),
         windows: HashMap::new(),
@@ -245,6 +344,10 @@ pub fn run() -> windows::core::Result<()> {
         stats: StatsTable::default(),
         reasons: HashMap::new(),
         global: PauseReasons::default(),
+        locked: false,
+        console_disconnected: false,
+        energy_saver: false,
+        power_saving: false,
         display_off: false,
         suspended: false,
         sent: HashMap::new(),
@@ -258,15 +361,22 @@ pub fn run() -> windows::core::Result<()> {
         preview_rx,
         preview_queue: VecDeque::new(),
         preview_busy: false,
+        update_tx,
+        update_rx,
+        update_checking: false,
+        update_status_text: format!("Version {} — Up to date", updater::current_version()),
+        update_ready_version: None,
         failed: HashSet::new(),
         reported: HashSet::new(),
         recorder: None,
-        taskbar_created: taskbar_created_msg(),
         menu_closed_at: None,
         shut_down: false,
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
-    with_app(|a| a.start());
+    with_app(|a| a.start(background));
+    if !background {
+        open_manager(hwnd, None);
+    }
     unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -284,7 +394,7 @@ pub fn run() -> windows::core::Result<()> {
 }
 
 impl App {
-    fn start(&mut self) {
+    fn start(&mut self, background: bool) {
         // A previous crash may have left a stale frame behind the icons.
         desktop::repaint_wallpaper();
         if self.cfg.autostart {
@@ -295,21 +405,32 @@ impl App {
         self.visibility = Some(Visibility::install(self.hwnd));
         self.os = Some(OsNotifications::register(self.hwnd));
         if !self.cfg.recent_seeded {
-            // Upgrading: start the Previous wallpapers list with what's on the monitors now.
+            // Upgrading: start the history list with what's on the monitors now.
             self.cfg.seed_recent(&paths::cache_dir(), unix_now());
             self.save();
         }
+        let _ = shell::ensure_start_menu_shortcut();
         if !self.cfg.first_run_done {
-            let _ = shell::ensure_start_menu_shortcut();
-            self.tray.notify("Livepaper", FIRST_RUN_TEXT);
+            if background {
+                self.tray.notify("Livepaper", FIRST_RUN_TEXT);
+            }
             self.cfg.first_run_done = true;
             self.save();
+        }
+        self.update_ready_version = updater::staged_version_fast(&paths::updates_dir());
+        if let Some(ver) = &self.update_ready_version {
+            self.update_status_text = format!("Update v{ver} ready — restart to apply");
+        }
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_UPDATE, UPDATE_INITIAL_DELAY_MS, None);
         }
         self.update_tooltip();
     }
 
     fn save(&self) {
-        let _ = self.cfg.save(&self.cfg_path);
+        if self.cfg_writable {
+            let _ = self.cfg.save(&self.cfg_path);
+        }
     }
 
     fn refresh_monitors(&mut self) {
@@ -318,6 +439,41 @@ impl App {
 
     fn monitor_by_number(&self, n: u32) -> Option<&MonitorInfo> {
         self.monitors.iter().find(|m| m.number == n)
+    }
+
+    fn default_target(&self) -> Target {
+        self.monitors
+            .iter()
+            .find(|m| m.primary)
+            .or(self.monitors.first())
+            .map(|m| Target::Monitor(m.number))
+            .unwrap_or(Target::Monitor(1))
+    }
+
+    fn target_valid(&self, t: &Target) -> bool {
+        match t {
+            Target::Monitor(n) => self.monitor_by_number(*n).is_some(),
+            Target::All => self.monitors.len() >= 2,
+        }
+    }
+
+    fn work_area_for(&self, t: &Target) -> Rect {
+        let fallback = Rect { left: 0, top: 0, right: 1920, bottom: 1040 };
+        match t {
+            Target::Monitor(n) => self
+                .monitor_by_number(*n)
+                .or_else(|| self.monitors.iter().find(|m| m.primary))
+                .or(self.monitors.first())
+                .map(|m| m.work)
+                .unwrap_or(fallback),
+            Target::All => self
+                .monitors
+                .iter()
+                .find(|m| m.primary)
+                .or(self.monitors.first())
+                .map(|m| m.work)
+                .unwrap_or(fallback),
+        }
     }
 
     /// Waits until a playback thread has processed every command sent so far.
@@ -329,12 +485,16 @@ impl App {
 
     /// Makes windows and playback threads match the monitors and the config.
     fn apply(&mut self) {
+        if self.shut_down {
+            return;
+        }
         // Report configured files that are gone.
         for m in &self.monitors {
-            if let Some(f) = self.cfg.monitor(&m.id).and_then(|c| c.file.clone()) {
-                if !f.exists() && self.reported.insert((f.clone(), "missing")) {
-                    self.tray.notify("Livepaper", &cant_play_text(&file_name(&f)));
-                }
+            if let Some(f) = self.cfg.monitor(&m.id).and_then(|c| c.file.clone())
+                && !f.exists()
+                && self.reported.insert((f.clone(), "missing"))
+            {
+                self.tray.notify("Livepaper", &missing_file_text(&file_name(&f)));
             }
         }
         let mut plan = plan_assignments(&self.monitors, &self.cfg);
@@ -342,7 +502,7 @@ impl App {
             list.retain(|(_, f, _)| f.exists() && !self.failed.contains(f));
         }
         plan.retain(|_, list| !list.is_empty());
-        let wanted: HashMap<String, livepaper_core::geometry::Rect> = plan.values().flatten().map(|(m, _, _)| (m.id.clone(), m.rect)).collect();
+        let wanted: HashMap<String, Rect> = plan.values().flatten().map(|(m, _, _)| (m.id.clone(), m.rect)).collect();
 
         let actions = diff_threads(&self.threads.keys().copied().collect(), &plan);
 
@@ -374,10 +534,10 @@ impl App {
         }
         if let Some(host) = self.host {
             for (id, rect) in &wanted {
-                if !self.windows.contains_key(id) {
-                    if let Ok(w) = desktop::create_monitor_window(&host, *rect) {
-                        self.windows.insert(id.clone(), (w, *rect));
-                    }
+                if !self.windows.contains_key(id)
+                    && let Ok(w) = desktop::create_monitor_window(&host, *rect)
+                {
+                    self.windows.insert(id.clone(), (w, *rect));
                 }
             }
         }
@@ -420,6 +580,7 @@ impl App {
         }
         self.send_pauses(true);
         self.update_tooltip();
+        self.refresh_manager_window();
     }
 
     fn assignments_for(&self, list: &[(MonitorInfo, PathBuf, FitMode)]) -> Vec<Assignment> {
@@ -438,7 +599,7 @@ impl App {
         r
     }
 
-    /// Tells threads about pause reasons that changed (all of them when orce,
+    /// Tells threads about pause reasons that changed (all of them when `force`,
     /// e.g. after new assignments).
     fn send_pauses(&mut self, force: bool) {
         if force {
@@ -493,7 +654,7 @@ impl App {
     fn on_visibility(&mut self) {
         visibility::clear_pending();
         let snaps = visibility::snapshot_windows();
-        let works: Vec<(String, livepaper_core::geometry::Rect)> = self.monitors.iter().map(|m| (m.id.clone(), m.work)).collect();
+        let works: Vec<(String, Rect)> = self.monitors.iter().map(|m| (m.id.clone(), m.work)).collect();
         let covered = visibility::covered_monitors(&snaps, &works);
         visibility::set_covered(!covered.is_empty());
         let fullscreen = visibility::fullscreen_app_monitor();
@@ -504,13 +665,20 @@ impl App {
         }
         self.send_pauses(false);
         self.update_tooltip();
+        self.refresh_manager_window();
     }
 
     fn on_os_event(&mut self, e: OsEvent) {
         match e {
-            OsEvent::Locked(on) => self.global.set(PauseReasons::LOCKED, on),
+            OsEvent::Locked(_) | OsEvent::ConsoleDisconnected(_) => {
+                let lock_on = apply_session_lock_state(&mut self.locked, &mut self.console_disconnected, e);
+                self.global.set(PauseReasons::LOCKED, lock_on);
+            }
             OsEvent::DisplayOff(on) => self.display_off = on,
-            OsEvent::BatterySaver(on) => self.global.set(PauseReasons::BATTERY_SAVER, on),
+            OsEvent::EnergySaver(_) | OsEvent::PowerSaving(_) => {
+                let saver_on = apply_battery_saver_state(&mut self.energy_saver, &mut self.power_saving, e);
+                self.global.set(PauseReasons::BATTERY_SAVER, saver_on);
+            }
             OsEvent::Suspended(on) => {
                 self.suspended = on;
                 if !on {
@@ -522,6 +690,7 @@ impl App {
         self.global.set(PauseReasons::DISPLAY_OFF, self.display_off || self.suspended);
         self.send_pauses(false);
         self.update_tooltip();
+        self.refresh_manager_window();
     }
 
     fn views(&self) -> Vec<MonitorView> {
@@ -548,6 +717,27 @@ impl App {
             .collect()
     }
 
+    fn hw_summary(&self, views: &[MonitorView]) -> String {
+        if self.monitors.is_empty() {
+            return "No active monitors detected.".to_owned();
+        }
+        let mut lines = Vec::with_capacity(self.monitors.len() + 1);
+        lines.push("Monitors & Hardware:".to_owned());
+        for (m, v) in self.monitors.iter().zip(views.iter()) {
+            let (w, h) = m.size();
+            let path = match v.status {
+                MonitorStatus::Empty => "Idle (no wallpaper)",
+                MonitorStatus::Playing(DecodePath::Hardware) => "Playing · Hardware GPU",
+                MonitorStatus::Playing(DecodePath::Software) => "Playing · Software CPU",
+                MonitorStatus::Playing(DecodePath::Warp) => "Playing · WARP Software",
+                MonitorStatus::Paused(_) => "Paused",
+            };
+            let pri = if m.primary { " (primary)" } else { "" };
+            lines.push(format!("Monitor {}{pri}: {w}×{h} @ {} Hz · {} · {path}", m.number, m.refresh_hz, m.adapter_name));
+        }
+        lines.join("\r\n")
+    }
+
     fn update_tooltip(&mut self) {
         let views = self.views();
         let t = ui_model::tooltip(&views, self.cfg.paused);
@@ -568,10 +758,81 @@ impl App {
         }
     }
 
+    fn on_update_timer(&mut self) {
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_UPDATE, UPDATE_POLL_MS, None);
+        }
+        self.maybe_auto_check_updates();
+    }
+
+    fn maybe_auto_check_updates(&mut self) {
+        if self.update_checking || self.shut_down {
+            return;
+        }
+        let battery_saver = self.global.contains(PauseReasons::BATTERY_SAVER);
+        if livepaper_core::update::should_auto_check(self.cfg.auto_update, battery_saver, self.cfg.last_update_check, unix_now()) {
+            self.start_update_check(false);
+        }
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_checking || self.shut_down {
+            return;
+        }
+        self.update_checking = true;
+        self.update_status_text = "Checking for updates…".to_owned();
+        if !updater::spawn_check(paths::updates_dir(), manual, self.update_tx.clone(), SendHwnd(self.hwnd)) {
+            self.on_update_events();
+            return;
+        }
+        self.refresh_manager_window();
+    }
+
+    fn on_update_events(&mut self) {
+        let mut changed = false;
+        let mut save_cfg = false;
+        let current = updater::current_version().to_string();
+        while let Ok(out) = self.update_rx.try_recv() {
+            changed = true;
+            if apply_update_outcome(
+                &mut self.update_checking,
+                &mut self.update_status_text,
+                &mut self.update_ready_version,
+                &mut self.cfg.last_update_check,
+                &current,
+                out,
+            ) {
+                save_cfg = true;
+            }
+        }
+        if save_cfg {
+            self.save();
+        }
+        if changed {
+            self.refresh_manager_window();
+        }
+    }
+
+    fn apply_staged_update(&mut self) {
+        match updater::launch_staged_installer(&paths::updates_dir(), false) {
+            Ok(true) => self.shutdown(),
+            Ok(false) => {
+                self.update_ready_version = None;
+                self.update_status_text = format!("Version {} — No staged update found", updater::current_version());
+                self.refresh_manager_window();
+            }
+            Err(e) => {
+                self.update_ready_version = None;
+                self.update_status_text = format!("Could not start update: {e}");
+                self.refresh_manager_window();
+            }
+        }
+    }
+
     fn menu(&mut self) -> Vec<ui_model::MenuItem> {
         self.reap_recorder();
         let recording = self.recorder.as_ref().map(|r| r.mode());
-        ui_model::build_menu(&self.views(), self.cfg.paused, recording, self.cfg.autostart)
+        ui_model::build_menu(&self.views(), self.cfg.paused, recording, self.cfg.autostart, self.update_ready_version.as_deref())
     }
 
     /// Starts a telemetry recording. Only pauses every other monitor so their
@@ -593,6 +854,7 @@ impl App {
                     SetTimer(Some(self.hwnd), TIMER_RECORDING, RECORDING_CHECK_MS, None);
                 }
                 self.update_tooltip();
+                self.refresh_manager_window();
             }
             Err(e) => self.tray.notify("Livepaper", &format!("Couldn't start recording: {e}")),
         }
@@ -610,6 +872,7 @@ impl App {
         self.send_pauses(false);
         self.update_tooltip();
         if !self.shut_down {
+            self.refresh_manager_window();
             self.tray.notify("Livepaper", &format!("Telemetry saved: {}", file_name(&path)));
         }
     }
@@ -626,6 +889,7 @@ impl App {
         self.save();
         self.send_pauses(false);
         self.update_tooltip();
+        self.refresh_manager_window();
     }
 
     /// Points the given monitors at `file` (converting GIFs first).
@@ -660,7 +924,7 @@ impl App {
         self.save();
         self.apply();
         self.queue_preview(chosen);
-        self.refresh_history_window();
+        self.refresh_manager_window();
     }
 
     fn on_gif_done(&mut self) {
@@ -684,7 +948,6 @@ impl App {
                     }
                     if forget_failed(&mut self.cfg.recent, &file) {
                         self.save();
-                        self.refresh_history_window();
                     }
                 }
                 PlaybackEvent::DecodePath { monitor_id, file, path } => {
@@ -699,6 +962,7 @@ impl App {
             self.apply();
         }
         self.update_tooltip();
+        self.refresh_manager_window();
     }
 
     /// Monitors, GPUs or Explorer's desktop may have changed. Windows sends several
@@ -710,7 +974,7 @@ impl App {
     }
 
     /// Re-reads monitors, re-finds Explorer's desktop window and rebuilds every
-    /// monitor window, then lets [App::apply] start, stop and re-assign threads.
+    /// monitor window, then lets [`App::apply`] start, stop and re-assign threads.
     fn rebuild_after_topology_change(&mut self) {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_TOPOLOGY);
@@ -736,12 +1000,6 @@ impl App {
         }
         self.monitors = monitors;
         self.host = host;
-        // The Previous wallpapers window was for a monitor that's gone.
-        if let Some(Target::Monitor(n)) = history_window::target()
-            && self.monitor_by_number(n).is_none()
-        {
-            history_window::close();
-        }
         if had_windows {
             desktop::repaint_wallpaper();
         }
@@ -749,7 +1007,7 @@ impl App {
         self.on_visibility();
     }
 
-    /// The Previous wallpapers window's items for `target`, most recent first. Files that
+    /// The Manager window's items for `target`, most recent first. Files that
     /// no longer exist are left out (and kept in the history).
     fn history_items(&self, target: &Target) -> Vec<ItemView> {
         let now = unix_now();
@@ -769,11 +1027,52 @@ impl App {
             .collect()
     }
 
-    /// Shows the history's current state in the window, if it's open.
-    fn refresh_history_window(&self) {
-        if let Some(t) = history_window::target() {
-            history_window::update(self.history_items(&t));
+    fn manager_snapshot(&self, target: Target) -> ManagerSnapshot {
+        let monitors = self.views();
+        let status_text = ui_model::status_summary(
+            &monitors,
+            match target {
+                Target::Monitor(n) => Some(n),
+                Target::All => None,
+            },
+            self.cfg.paused,
+        );
+        let hw_summary = self.hw_summary(&monitors);
+        let items = self.history_items(&target);
+        ManagerSnapshot {
+            monitors,
+            target,
+            items,
+            view: self.cfg.ui.history_view,
+            paused: self.cfg.paused,
+            autostart: self.cfg.autostart,
+            auto_update: self.cfg.auto_update,
+            recording: self.recorder.as_ref().map(|r| r.mode()),
+            status_text,
+            update_status_text: self.update_status_text.clone(),
+            update_checking: self.update_checking,
+            update_ready_version: self.update_ready_version.clone(),
+            hw_summary,
         }
+    }
+
+    /// Refreshes the open Manager window with the current state.
+    fn refresh_manager_window(&self) {
+        if self.shut_down || !history_window::is_open() {
+            return;
+        }
+        let target = history_window::target()
+            .filter(|t| self.target_valid(t))
+            .unwrap_or_else(|| self.default_target());
+        history_window::update(self.manager_snapshot(target));
+    }
+
+    fn refresh_manager_window_for(&self, target: Target) {
+        if self.shut_down || !history_window::is_open() {
+            return;
+        }
+        let resolved = if self.target_valid(&target) { target } else { self.default_target() };
+        history_window::update(self.manager_snapshot(resolved));
     }
 
     /// Before the window opens: deletes previews no entry uses, and queues the missing ones.
@@ -808,7 +1107,7 @@ impl App {
 
     /// Makes the next queued preview on a thread of its own, which ends when it's done.
     fn start_next_preview(&mut self) {
-        if self.preview_busy {
+        if self.preview_busy || self.shut_down {
             return;
         }
         let Some((file, src)) = self.preview_queue.pop_front() else { return };
@@ -841,14 +1140,14 @@ impl App {
         }
         if any {
             self.save();
-            self.refresh_history_window();
+            self.refresh_manager_window();
         }
         self.start_next_preview();
     }
 
-    /// What the user did in the Previous wallpapers window (all but Choose and Closed,
+    /// What the user did in the Manager window (all except ChooseFile and Closed,
     /// which are handled without the app borrowed).
-    fn on_history_event(&mut self, ev: WindowEvent) {
+    fn on_window_action(&mut self, ev: WindowEvent) {
         match ev {
             WindowEvent::Pick(file) => self.pick_from_history(file),
             WindowEvent::Remove(file) => {
@@ -858,18 +1157,60 @@ impl App {
                 }
                 history::remove(&mut self.cfg.recent, &file);
                 self.save();
-                self.refresh_history_window();
+                self.refresh_manager_window();
             }
             WindowEvent::ShowInFolder(file) => shell::show_in_folder(&file),
             WindowEvent::ViewChanged(v) => {
                 self.cfg.ui.history_view = v;
                 self.save();
             }
+            WindowEvent::SelectTarget(t) => self.refresh_manager_window_for(t),
+            WindowEvent::SetFit(fit) => {
+                let Some(target) = history_window::target() else { return };
+                let ids = history_ids(&target, &self.monitors);
+                if !ids.is_empty() {
+                    for id in ids {
+                        self.cfg.monitor_entry(&id).fit = fit;
+                    }
+                    self.save();
+                    self.apply();
+                }
+            }
+            WindowEvent::Clear => {
+                let Some(target) = history_window::target() else { return };
+                let ids = history_ids(&target, &self.monitors);
+                if !ids.is_empty() {
+                    for id in ids {
+                        self.cfg.monitor_entry(&id).file = None;
+                    }
+                    self.save();
+                    self.apply();
+                }
+            }
+            WindowEvent::TogglePause => self.toggle_pause(),
+            WindowEvent::ToggleAutostart(on) => {
+                if shell::set_autostart(on).is_ok() {
+                    self.cfg.autostart = on;
+                    self.save();
+                }
+                self.refresh_manager_window();
+            }
+            WindowEvent::ToggleAutoUpdate(on) => {
+                self.cfg.auto_update = on;
+                self.save();
+                self.refresh_manager_window();
+            }
+            WindowEvent::CheckForUpdates => self.start_update_check(true),
+            WindowEvent::ApplyUpdate => self.apply_staged_update(),
+            WindowEvent::StartRecording(mode) => self.start_recording(mode),
+            WindowEvent::StopRecording => self.stop_recording(),
+            WindowEvent::OpenTelemetryFolder => shell::open_folder(&paths::telemetry_dir()),
+            WindowEvent::Quit => self.shutdown(),
             WindowEvent::ChooseFile | WindowEvent::Closed => {}
         }
     }
 
-    /// Applies `file` to the monitors the window is for.
+    /// Applies `file` to the monitors the window currently targets.
     fn pick_from_history(&mut self, file: PathBuf) {
         let Some(target) = history_window::target() else { return };
         let ids = history_ids(&target, &self.monitors);
@@ -880,11 +1221,9 @@ impl App {
 
     fn handle(&mut self, cmd: MenuCmd) -> Option<PendingUi> {
         match cmd {
-            MenuCmd::ChooseFile(n) => return self.monitor_by_number(n).map(|m| PendingUi::History(Target::Monitor(n), m.work)),
-            MenuCmd::SameFileAll => {
-                let primary = self.monitors.iter().find(|m| m.primary).or(self.monitors.first());
-                return primary.map(|m| PendingUi::History(Target::All, m.work));
-            }
+            MenuCmd::OpenWindow => return Some(PendingUi::Manager(None)),
+            MenuCmd::ChooseFile(n) => return Some(PendingUi::Manager(Some(Target::Monitor(n)))),
+            MenuCmd::SameFileAll => return Some(PendingUi::Manager(Some(Target::All))),
             MenuCmd::SetFit(n, fit) => {
                 if let Some(id) = self.monitor_by_number(n).map(|m| m.id.clone()) {
                     self.cfg.monitor_entry(&id).fit = fit;
@@ -906,7 +1245,10 @@ impl App {
                     self.cfg.autostart = on;
                     self.save();
                 }
+                self.refresh_manager_window();
             }
+            MenuCmd::CheckForUpdates => self.start_update_check(true),
+            MenuCmd::ApplyUpdate => self.apply_staged_update(),
             MenuCmd::OpenTelemetryFolder => shell::open_folder(&paths::telemetry_dir()),
             MenuCmd::RecordAll => self.start_recording(RecordMode::All),
             MenuCmd::RecordOnly(n) => {
@@ -927,6 +1269,13 @@ impl App {
             return;
         }
         self.shut_down = true;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_UPDATE);
+            let _ = KillTimer(Some(self.hwnd), TIMER_TOPOLOGY);
+            let _ = KillTimer(Some(self.hwnd), TIMER_TRIM);
+            let _ = KillTimer(Some(self.hwnd), TIMER_SETTLE);
+            let _ = KillTimer(Some(self.hwnd), TIMER_ICON);
+        }
         history_window::close();
         self.stop_recording();
         self.visibility = None;
@@ -945,8 +1294,8 @@ impl App {
 
 /// A window to open once the app is no longer borrowed.
 enum PendingUi {
-    /// The Previous wallpapers window, centred in this work area.
-    History(Target, livepaper_core::geometry::Rect),
+    /// The Main Manager window, optionally targeting a specific monitor or All.
+    Manager(Option<Target>),
 }
 
 /// Shows the tray menu (outside any borrow) and carries out the choice.
@@ -957,23 +1306,30 @@ fn show_menu_and_handle(hwnd: HWND) {
     let Some(cmd) = cmd else { return };
     let Some(Some(pending)) = with_app(|a| a.handle(cmd)) else { return };
     match pending {
-        PendingUi::History(target, work) => open_history(hwnd, target, work),
+        PendingUi::Manager(target) => open_manager(hwnd, target),
     }
 }
 
-/// Opens (or retargets) the Previous wallpapers window. Creating it sends messages, so
+/// Opens (or refreshes & raises) the Main Manager window. Creating it sends messages, so
 /// the app isn't borrowed meanwhile.
-fn open_history(hwnd: HWND, target: Target, work: livepaper_core::geometry::Rect) {
-    let Some((items, view)) = with_app(|a| {
+fn open_manager(hwnd: HWND, target: Option<Target>) {
+    let force_wallpapers_tab = target.is_some();
+    let Some((work, snap)) = with_app(|a| {
+        a.reap_recorder();
         a.prepare_history();
-        (a.history_items(&target), a.cfg.ui.history_view)
+        let resolved = target
+            .or_else(history_window::target)
+            .filter(|t| a.target_valid(t))
+            .unwrap_or_else(|| a.default_target());
+        let work = a.work_area_for(&resolved);
+        (work, a.manager_snapshot(resolved))
     }) else {
         return;
     };
-    let _ = history_window::open(target, work, items, view, Box::new(move |e| on_window_event(hwnd, e)));
+    let _ = history_window::open(work, snap, force_wallpapers_tab, Box::new(move |e| on_window_event(hwnd, e)));
 }
 
-/// An event from the Previous wallpapers window. It can arrive while the app is borrowed
+/// An event from the Manager window. It can arrive while the app is borrowed
 /// (the app closes the window), so Closed needs nothing from it.
 fn on_window_event(hwnd: HWND, ev: WindowEvent) {
     match ev {
@@ -992,7 +1348,7 @@ fn on_window_event(hwnd: HWND, ev: WindowEvent) {
             }
         }
         ev => {
-            with_app(|a| a.on_history_event(ev));
+            with_app(|a| a.on_window_action(ev));
         }
     }
 }
@@ -1003,7 +1359,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // NOTIFYICON_VERSION_4: the event is in the low word of lParam.
             match (lp.0 & 0xFFFF) as u32 {
                 NIN_SELECT => {
-                    with_app(|a| a.toggle_pause());
+                    open_manager(hwnd, None);
                 }
                 // Keyboard Enter/Space on the icon, or a right-click / menu key: show the menu.
                 NIN_KEYSELECT | WM_CONTEXTMENU => {
@@ -1020,6 +1376,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
+        WM_SHOW_WINDOW => {
+            open_manager(hwnd, None);
+            LRESULT(0)
+        }
         WM_SHOW_MENU => {
             show_menu_and_handle(hwnd);
             LRESULT(0)
@@ -1034,6 +1394,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_GIF_DONE => {
             deliver(AppEvent::GifDone);
+            LRESULT(0)
+        }
+        WM_UPDATE_EVENT => {
+            deliver(AppEvent::UpdateEvent);
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
@@ -1090,6 +1454,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with_app(|a| a.on_icon_timer());
             LRESULT(0)
         }
+        WM_TIMER if wp.0 == TIMER_UPDATE => {
+            with_app(|a| a.on_update_timer());
+            LRESULT(0)
+        }
         WM_TIMER if wp.0 == TIMER_TOPOLOGY => {
             deliver(AppEvent::TopologyTimer);
             LRESULT(0)
@@ -1097,12 +1465,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => {
             if wp.0 != 0 {
-                with_app(|a| a.shutdown());
+                deliver(AppEvent::Shutdown);
             }
             LRESULT(0)
         }
         _ => {
-            let tc = with_app(|a| a.taskbar_created).unwrap_or(0);
+            let tc = TASKBAR_CREATED.load(Ordering::Relaxed);
             if tc != 0 && msg == tc {
                 deliver(AppEvent::TaskbarCreated);
                 return LRESULT(0);
@@ -1150,7 +1518,7 @@ mod tests {
     }
 
     fn mon(id: &str, number: u32) -> MonitorInfo {
-        let rect = livepaper_core::geometry::Rect { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let rect = Rect { left: 0, top: 0, right: 1920, bottom: 1080 };
         MonitorInfo {
             id: id.into(),
             gdi_name: format!("\\\\.\\DISPLAY{number}"),
@@ -1188,7 +1556,142 @@ mod tests {
     #[test]
     fn notification_copy() {
         assert_eq!(cant_play_text("a.mkv"), "Can't play this file: a.mkv. Try an MP4 (H.264) video.");
+        assert_eq!(missing_file_text("gone.mp4"), "Wallpaper file not found: gone.mp4");
         assert_eq!(couldnt_convert_text("b.gif", "no frames"), "Couldn't convert b.gif: no frames");
         assert_eq!(cpu_decode_text(2, "c.mp4"), "Monitor 2 is decoding c.mp4 on the CPU. Re-encode it to H.264 so your GPU can decode it.");
+    }
+
+    #[test]
+    fn console_reconnect_does_not_clear_lock_screen() {
+        let mut locked = false;
+        let mut disconnected = false;
+        assert!(apply_session_lock_state(&mut locked, &mut disconnected, OsEvent::Locked(true)));
+        assert!(apply_session_lock_state(&mut locked, &mut disconnected, OsEvent::ConsoleDisconnected(true)));
+        // Switching back to this user's console while the lock screen is still up must keep LOCKED active.
+        assert!(apply_session_lock_state(&mut locked, &mut disconnected, OsEvent::ConsoleDisconnected(false)));
+        assert!(locked);
+        assert!(!disconnected);
+        // Only unlocking clears LOCKED.
+        assert!(!apply_session_lock_state(&mut locked, &mut disconnected, OsEvent::Locked(false)));
+    }
+
+    #[test]
+    fn power_saving_false_does_not_clear_energy_saver_true() {
+        let mut energy_saver = false;
+        let mut power_saving = false;
+        assert!(apply_battery_saver_state(&mut energy_saver, &mut power_saving, OsEvent::EnergySaver(true)));
+        assert!(energy_saver);
+        assert!(!power_saving);
+
+        // Windows 11 systems broadcast GUID_POWER_SAVING_STATUS = 0 alongside GUID_ENERGY_SAVER_STATUS = 1;
+        // that must NOT clear BATTERY_SAVER.
+        assert!(apply_battery_saver_state(&mut energy_saver, &mut power_saving, OsEvent::PowerSaving(false)));
+        assert!(energy_saver);
+        assert!(!power_saving);
+
+        // Turning both on and clearing only EnergySaver must still keep BATTERY_SAVER active via PowerSaving.
+        assert!(apply_battery_saver_state(&mut energy_saver, &mut power_saving, OsEvent::PowerSaving(true)));
+        assert!(apply_battery_saver_state(&mut energy_saver, &mut power_saving, OsEvent::EnergySaver(false)));
+        assert!(!energy_saver);
+        assert!(power_saving);
+
+        // Only when both are false does BATTERY_SAVER clear.
+        assert!(!apply_battery_saver_state(&mut energy_saver, &mut power_saving, OsEvent::PowerSaving(false)));
+    }
+
+    #[test]
+    fn failed_update_outcome_does_not_persist_last_update_check() {
+        let mut checking = true;
+        let mut status = String::new();
+        let mut ready: Option<String> = None;
+        let mut last_check = 1234i64;
+
+        let should_save = apply_update_outcome(
+            &mut checking,
+            &mut status,
+            &mut ready,
+            &mut last_check,
+            "0.2.0",
+            updater::UpdateOutcome {
+                manual: false,
+                event: updater::UpdateEvent::Failed("offline".into()),
+                checked_at: 9999,
+            },
+        );
+        assert!(!should_save, "Failed outcome must not trigger config save");
+        assert!(!checking);
+        assert_eq!(last_check, 1234, "Failed outcome must not overwrite last_update_check");
+        assert_eq!(status, "Version 0.2.0 — Up to date");
+
+        // Manual failure shows error message but still does NOT persist last_update_check.
+        checking = true;
+        let should_save = apply_update_outcome(
+            &mut checking,
+            &mut status,
+            &mut ready,
+            &mut last_check,
+            "0.2.0",
+            updater::UpdateOutcome {
+                manual: true,
+                event: updater::UpdateEvent::Failed("network error".into()),
+                checked_at: 9999,
+            },
+        );
+        assert!(!should_save);
+        assert!(!checking);
+        assert_eq!(last_check, 1234);
+        assert_eq!(status, "Version 0.2.0 — Update check failed: network error");
+
+        // UpToDate persists last_update_check.
+        let should_save = apply_update_outcome(
+            &mut checking,
+            &mut status,
+            &mut ready,
+            &mut last_check,
+            "0.2.0",
+            updater::UpdateOutcome {
+                manual: false,
+                event: updater::UpdateEvent::UpToDate,
+                checked_at: 5000,
+            },
+        );
+        assert!(should_save);
+        assert_eq!(last_check, 5000);
+
+        // Ready persists last_update_check and records ready version.
+        let should_save = apply_update_outcome(
+            &mut checking,
+            &mut status,
+            &mut ready,
+            &mut last_check,
+            "0.2.0",
+            updater::UpdateOutcome {
+                manual: false,
+                event: updater::UpdateEvent::Ready { version: "0.3.0".into() },
+                checked_at: 6000,
+            },
+        );
+        assert!(should_save);
+        assert_eq!(last_check, 6000);
+        assert_eq!(ready.as_deref(), Some("0.3.0"));
+    }
+
+    #[test]
+    fn shutdown_and_taskbar_created_queue_when_app_is_busy() {
+        let cell: RefCell<Option<Vec<AppEvent>>> = RefCell::new(Some(Vec::new()));
+        let queue = RefCell::new(VecDeque::new());
+        let apply = |v: &mut Vec<AppEvent>, e: AppEvent| v.push(e);
+        {
+            let _busy = cell.borrow_mut();
+            queue.borrow_mut().push_back(AppEvent::TaskbarCreated);
+            queue.borrow_mut().push_back(AppEvent::Shutdown);
+            drain_into(&cell, &queue, apply);
+        }
+        assert!(cell.borrow().as_ref().unwrap().is_empty());
+        drain_into(&cell, &queue, apply);
+        assert_eq!(
+            cell.borrow().as_ref().unwrap(),
+            &vec![AppEvent::TaskbarCreated, AppEvent::Shutdown]
+        );
     }
 }

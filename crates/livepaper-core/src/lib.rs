@@ -6,5 +6,6 @@ pub mod geometry;
 pub mod history;
 pub mod icon;
 pub mod telemetry;
+pub mod update;
 #[cfg(windows)]
 pub mod media;

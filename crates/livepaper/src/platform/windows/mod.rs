@@ -11,6 +11,7 @@ pub mod preview;
 pub mod shell;
 pub mod telemetry;
 pub mod tray;
+pub mod updater;
 pub mod visibility;
 
 /// True if `LIVEPAPER_FORCE` asks for this fallback (`software`, `warp` or `shader`),

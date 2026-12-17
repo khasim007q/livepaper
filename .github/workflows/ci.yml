@@ -1,0 +1,158 @@
+name: CI — Build, Test & Dev Packaging
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - main
+      - 'feat/**'
+      - 'fix/**'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-ci:
+    name: Windows Build, Tests, Fallback & E2E
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Run full workspace test suite
+        run: cargo test --workspace -- --nocapture
+
+      - name: Verify hardware fallback paths (WARP & shader & software)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host '--- Testing WARP fallback path ---'
+          $env:LIVEPAPER_FORCE = 'warp'
+          cargo test -p livepaper --lib gpu -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p livepaper --lib presenter -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p livepaper --lib playback -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host '--- Testing shader fallback path ---'
+          $env:LIVEPAPER_FORCE = 'shader'
+          cargo test -p livepaper --lib playback -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host '--- Testing CPU software decode fallback path ---'
+          $env:LIVEPAPER_FORCE = 'software'
+          cargo test -p livepaper --lib playback -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:LIVEPAPER_FORCE -ErrorAction SilentlyContinue
+
+      - name: Run Clippy check on workspace
+        run: |
+          cargo clippy --workspace --all-targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build release binaries
+        run: |
+          cargo build --workspace --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Audit PE imports (zero non-inbox runtime DLLs)
+        run: |
+          .\scripts\check-pe-imports.ps1 -Path target\release\livepaper.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\scripts\check-pe-imports.ps1 -Path target\release\livepaper-analyze.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run sandboxed Windows E2E smoke & adversarial tests
+        run: |
+          .\scripts\e2e-windows.ps1 -ExePath target\release\livepaper.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build dev Inno Setup installer & portable zip
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cargoToml = Get-Content -LiteralPath Cargo.toml -Raw
+          if ($cargoToml -notmatch '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') {
+            throw 'Could not parse [workspace.package] version from Cargo.toml'
+          }
+          $ver = $Matches[1]
+
+          $iscc = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          }
+          if (-not (Test-Path $iscc)) {
+            throw 'ISCC.exe not found after installing Inno Setup.'
+          }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          & $iscc "/DMyAppVersion=$ver" 'installer\livepaper.iss'
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+          $zipPath = "dist\Livepaper-$ver-windows-x64-dev.zip"
+          Compress-Archive -Path target\release\livepaper.exe, target\release\livepaper-analyze.exe, LICENSE -DestinationPath $zipPath -Force
+
+      - name: Upload Windows dev build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: livepaper-windows-dev-${{ github.sha }}
+          path: dist/*
+          retention-days: 14
+
+  cross-platform-dev-check:
+    name: Cross-Platform Core Check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check workspace compilation on ${{ matrix.os }}
+        run: cargo check --workspace
+
+      - name: Run platform-neutral core & analyzer tests
+        run: |
+          cargo test -p livepaper-core
+          cargo test -p livepaper-analyze

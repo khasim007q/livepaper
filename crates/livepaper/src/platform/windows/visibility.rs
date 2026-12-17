@@ -56,12 +56,25 @@ pub fn is_covering_candidate(w: &WindowSnapshot) -> bool {
     x & (WS_EX_TOOLWINDOW_ | WS_EX_NOACTIVATE_) == 0
 }
 
-/// Monitors (by id) whose work area is entirely covered by one candidate window.
+/// Edge tolerance (px) for the covering check: an auto-hidden taskbar reserves
+/// a 1–2 px edge strip on the monitor, which a maximized window does not cover.
+const COVER_TOLERANCE_PX: i32 = 2;
+
+/// Monitors (by id) whose work area is covered (within 2 px on each edge) by one candidate window.
 pub fn covered_monitors(windows: &[WindowSnapshot], monitors: &[(String, Rect)]) -> HashSet<String> {
     let mut out = HashSet::new();
     for w in windows.iter().filter(|w| is_covering_candidate(w)) {
+        if w.rect.width() <= 0 || w.rect.height() <= 0 {
+            continue;
+        }
+        let expanded = Rect {
+            left: w.rect.left.saturating_sub(COVER_TOLERANCE_PX),
+            top: w.rect.top.saturating_sub(COVER_TOLERANCE_PX),
+            right: w.rect.right.saturating_add(COVER_TOLERANCE_PX),
+            bottom: w.rect.bottom.saturating_add(COVER_TOLERANCE_PX),
+        };
         for (id, work) in monitors {
-            if w.rect.contains_rect(work) {
+            if expanded.contains_rect(work) {
                 out.insert(id.clone());
             }
         }
@@ -344,5 +357,20 @@ mod tests {
         let c = covered_monitors(&[win(r(2560, 0, 4480, 1080))], &mons());
         assert_eq!(c.len(), 1);
         assert!(c.contains("m2"));
+    }
+
+    #[test]
+    fn auto_hide_taskbar_two_px_gap_still_covers_but_ten_px_does_not() {
+        let mon = vec![("m1".into(), r(0, 0, 2560, 1440))];
+        // 2 px gap along bottom (auto-hide taskbar) still counts as covered.
+        assert!(covered_monitors(&[win(r(0, 0, 2560, 1438))], &mon).contains("m1"));
+        // 2 px gap along right edge still counts as covered.
+        assert!(covered_monitors(&[win(r(0, 0, 2558, 1440))], &mon).contains("m1"));
+        // 2 px gap on all edges still counts as covered.
+        assert!(covered_monitors(&[win(r(2, 2, 2558, 1438))], &mon).contains("m1"));
+        // 3 px gap is beyond tolerance.
+        assert!(covered_monitors(&[win(r(0, 0, 2560, 1437))], &mon).is_empty());
+        // 10 px gap does not count as covered.
+        assert!(covered_monitors(&[win(r(0, 0, 2560, 1430))], &mon).is_empty());
     }
 }

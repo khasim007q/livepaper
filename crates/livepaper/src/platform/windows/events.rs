@@ -29,6 +29,10 @@ pub const WM_VISIBILITY: u32 = WM_APP + 5;
 pub const WM_DESKTOP_LOST: u32 = WM_APP + 6;
 /// A preview for the Previous wallpapers window finished.
 pub const WM_PREVIEW_DONE: u32 = WM_APP + 7;
+/// Open and focus the main Livepaper window (sent by a second launch).
+pub const WM_SHOW_WINDOW: u32 = WM_APP + 8;
+/// A background auto-update event arrived.
+pub const WM_UPDATE_EVENT: u32 = WM_APP + 9;
 /// Monitors changed and the debounce delay passed (timer id).
 pub const TIMER_TOPOLOGY: usize = 1;
 /// Everything has been paused for a while: give memory back (timer id).
@@ -61,17 +65,21 @@ pub const GUID_ENERGY_SAVER_STATUS: GUID = GUID::from_u128(0x550e8400_e29b_41d4_
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OsEvent {
     Locked(bool),
+    ConsoleDisconnected(bool),
     DisplayOff(bool),
-    BatterySaver(bool),
+    EnergySaver(bool),
+    PowerSaving(bool),
     Suspended(bool),
 }
 
-/// `WM_WTSSESSION_CHANGE` wParam → lock state. A console disconnect (fast user
-/// switching away) counts as locked.
+/// `WM_WTSSESSION_CHANGE` wParam → lock or console-disconnect state.
+/// Kept separate so reconnecting to the console while still locked doesn't clear the lock state.
 pub fn parse_session_change(wparam: usize) -> Option<OsEvent> {
     match wparam as u32 {
-        WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT => Some(OsEvent::Locked(true)),
-        WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT => Some(OsEvent::Locked(false)),
+        WTS_SESSION_LOCK => Some(OsEvent::Locked(true)),
+        WTS_SESSION_UNLOCK => Some(OsEvent::Locked(false)),
+        WTS_CONSOLE_DISCONNECT => Some(OsEvent::ConsoleDisconnected(true)),
+        WTS_CONSOLE_CONNECT => Some(OsEvent::ConsoleDisconnected(false)),
         _ => None,
     }
 }
@@ -104,7 +112,8 @@ pub fn parse_power_setting(bytes: &[u8]) -> Option<OsEvent> {
     match guid {
         // 0 = off, 1 = on, 2 = dimmed (still visible).
         GUID_CONSOLE_DISPLAY_STATE => Some(OsEvent::DisplayOff(value == 0)),
-        GUID_ENERGY_SAVER_STATUS | GUID_POWER_SAVING_STATUS => Some(OsEvent::BatterySaver(value != 0)),
+        GUID_ENERGY_SAVER_STATUS => Some(OsEvent::EnergySaver(value != 0)),
+        GUID_POWER_SAVING_STATUS => Some(OsEvent::PowerSaving(value != 0)),
         _ => None,
     }
 }
@@ -131,16 +140,20 @@ pub struct OsNotifications {
     session: bool,
 }
 
+const POWER_SETTING_GUIDS: [GUID; 3] = [
+    GUID_CONSOLE_DISPLAY_STATE,
+    GUID_ENERGY_SAVER_STATUS,
+    GUID_POWER_SAVING_STATUS,
+];
+
 impl OsNotifications {
     pub fn register(hwnd: HWND) -> OsNotifications {
         let session = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok();
         let recipient = HANDLE(hwnd.0);
-        let reg = |g: &GUID| unsafe { RegisterPowerSettingNotification(recipient, g, DEVICE_NOTIFY_WINDOW_HANDLE) }.ok();
-        let mut power: Vec<HPOWERNOTIFY> = reg(&GUID_CONSOLE_DISPLAY_STATE).into_iter().collect();
-        match reg(&GUID_ENERGY_SAVER_STATUS) {
-            Some(h) => power.push(h),
-            None => power.extend(reg(&GUID_POWER_SAVING_STATUS)),
-        }
+        let power = POWER_SETTING_GUIDS
+            .iter()
+            .filter_map(|g| unsafe { RegisterPowerSettingNotification(recipient, g, DEVICE_NOTIFY_WINDOW_HANDLE) }.ok())
+            .collect();
         OsNotifications { hwnd, power, session }
     }
 }
@@ -177,8 +190,8 @@ mod tests {
     fn session_events() {
         assert_eq!(parse_session_change(7), Some(OsEvent::Locked(true)));
         assert_eq!(parse_session_change(8), Some(OsEvent::Locked(false)));
-        assert_eq!(parse_session_change(2), Some(OsEvent::Locked(true)), "console disconnect (user switch)");
-        assert_eq!(parse_session_change(1), Some(OsEvent::Locked(false)));
+        assert_eq!(parse_session_change(2), Some(OsEvent::ConsoleDisconnected(true)), "console disconnect (user switch)");
+        assert_eq!(parse_session_change(1), Some(OsEvent::ConsoleDisconnected(false)));
         assert_eq!(parse_session_change(5), None);
     }
 
@@ -188,9 +201,14 @@ mod tests {
         assert_eq!(parse_power_setting(&off), Some(OsEvent::DisplayOff(true)));
         assert_eq!(parse_power_setting(&setting(GUID_CONSOLE_DISPLAY_STATE, 1)), Some(OsEvent::DisplayOff(false)));
         assert_eq!(parse_power_setting(&setting(GUID_CONSOLE_DISPLAY_STATE, 2)), Some(OsEvent::DisplayOff(false)), "dimmed is still visible");
-        assert_eq!(parse_power_setting(&setting(GUID_ENERGY_SAVER_STATUS, 1)), Some(OsEvent::BatterySaver(true)));
-        assert_eq!(parse_power_setting(&setting(GUID_ENERGY_SAVER_STATUS, 0)), Some(OsEvent::BatterySaver(false)));
-        assert_eq!(parse_power_setting(&setting(GUID_POWER_SAVING_STATUS, 1)), Some(OsEvent::BatterySaver(true)));
+        assert_eq!(parse_power_setting(&setting(GUID_ENERGY_SAVER_STATUS, 1)), Some(OsEvent::EnergySaver(true)));
+        assert_eq!(parse_power_setting(&setting(GUID_ENERGY_SAVER_STATUS, 0)), Some(OsEvent::EnergySaver(false)));
+        assert_eq!(parse_power_setting(&setting(GUID_POWER_SAVING_STATUS, 1)), Some(OsEvent::PowerSaving(true)));
+        assert_eq!(parse_power_setting(&setting(GUID_POWER_SAVING_STATUS, 0)), Some(OsEvent::PowerSaving(false)));
+        assert_ne!(
+            parse_power_setting(&setting(GUID_ENERGY_SAVER_STATUS, 1)),
+            parse_power_setting(&setting(GUID_POWER_SAVING_STATUS, 1))
+        );
         assert_eq!(parse_power_setting(&setting(GUID::from_u128(1), 1)), None);
         assert_eq!(parse_power_setting(&off[..10]), None, "truncated");
     }
@@ -200,5 +218,26 @@ mod tests {
         assert_eq!(parse_power_broadcast(PBT_APMSUSPEND), Some(OsEvent::Suspended(true)));
         assert_eq!(parse_power_broadcast(PBT_APMRESUMEAUTOMATIC), Some(OsEvent::Suspended(false)));
         assert_eq!(parse_power_broadcast(10), None);
+    }
+
+    #[test]
+    fn registers_both_battery_saver_guids_and_unique_app_messages() {
+        assert!(POWER_SETTING_GUIDS.contains(&GUID_CONSOLE_DISPLAY_STATE));
+        assert!(POWER_SETTING_GUIDS.contains(&GUID_ENERGY_SAVER_STATUS));
+        assert!(POWER_SETTING_GUIDS.contains(&GUID_POWER_SAVING_STATUS));
+
+        let msgs = [
+            WM_TRAY,
+            WM_SHOW_MENU,
+            WM_PLAYBACK,
+            WM_GIF_DONE,
+            WM_VISIBILITY,
+            WM_DESKTOP_LOST,
+            WM_PREVIEW_DONE,
+            WM_SHOW_WINDOW,
+            WM_UPDATE_EVENT,
+        ];
+        let unique: std::collections::HashSet<u32> = msgs.into_iter().collect();
+        assert_eq!(unique.len(), msgs.len());
     }
 }
