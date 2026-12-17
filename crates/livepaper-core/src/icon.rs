@@ -163,6 +163,107 @@ impl Morph {
     }
 }
 
+/// Colour palette for the handcrafted Pixel Paper application icon.
+/// Straight-alpha `0xAARRGGBB`.
+const APP_INK: u32 = 0xFF1B_1A22; // Dark charcoal border, crease & play mark
+const APP_PAPER: u32 = 0xFFFA_F4E6; // Warm cream paper sheet
+const APP_FOLD: u32 = 0xFFDD_D4C1; // Warm stone folded corner & soft flap shadow
+const APP_SHADOW: u32 = 0xFFC6_BCAE; // Inner fold corner shadow
+
+/// Master 32×32 pixel-art grid for the Livepaper application icon:
+/// stepped pixel-rounded warm-cream paper with unbroken dark-charcoal outline,
+/// folded top-right corner, and a bold centered dark-charcoal play triangle.
+const APP_GRID_32: [&str; 32] = [
+    "................................",
+    "................................",
+    ".......#############............",
+    "......##WWWWWWWWWWW##...........",
+    ".....##WWWWWWWWWWWW#F#..........",
+    ".....#WWWWWWWWWWWWW#FF#.........",
+    ".....#WWWWWWWWWWWWW#FFF#........",
+    ".....#WWWWWWWWWWWWW#FFFF#.......",
+    ".....#WWWWWWWWWWWWW#FFFFF#......",
+    ".....#WWWWWWWWWWWWW########.....",
+    ".....#WWWWWWWWWWWWWSFFFFFF#.....",
+    ".....#WWWWWWWWWWWWWWWWWWWW#.....",
+    ".....#WWWWWWWWWWWWWWWWWWWW#.....",
+    ".....#WWWWWWW##WWWWWWWWWWW#.....",
+    ".....#WWWWWWW####WWWWWWWWW#.....",
+    ".....#WWWWWWW######WWWWWWW#.....",
+    ".....#WWWWWWW########WWWWW#.....",
+    ".....#WWWWWWW##########WWW#.....",
+    ".....#WWWWWWW###########WW#.....",
+    ".....#WWWWWWW##########WWW#.....",
+    ".....#WWWWWWW########WWWWW#.....",
+    ".....#WWWWWWW######WWWWWWW#.....",
+    ".....#WWWWWWW####WWWWWWWWW#.....",
+    ".....#WWWWWWW##WWWWWWWWWWW#.....",
+    ".....#WWWWWWWWWWWWWWWWWWWW#.....",
+    ".....#WWWWWWWWWWWWWWWWWWWW#.....",
+    ".....#WWWWWWWWWWWWWWWWWWWW#.....",
+    ".....##WWWWWWWWWWWWWWWWWW##.....",
+    "......##WWWWWWWWWWWWWWWW##......",
+    ".......##################.......",
+    "................................",
+    "................................",
+];
+
+/// Dedicated 16×16 master grid used below 32 px (16, 20, 24) so stepped
+/// pixel-rounded corners, the folded corner, and play mark stay razor-sharp.
+const APP_GRID_16: [&str; 16] = [
+    "................",
+    "....#######.....",
+    "...##WWWWW##....",
+    "..##WWWWWW#F#...",
+    "..#WWWWWWW#FF#..",
+    "..#WWWWWWW####..",
+    "..#WWWWWWWSFF#..",
+    "..#WWWW#WWWWW#..",
+    "..#WWWW###WWW#..",
+    "..#WWWW#####W#..",
+    "..#WWWW###WWW#..",
+    "..#WWWW#WWWWW#..",
+    "..##WWWWWWWW##..",
+    "...##WWWWWW##...",
+    "....########....",
+    "................",
+];
+
+fn app_pixel(ch: u8) -> u32 {
+    match ch {
+        b'#' => APP_INK,
+        b'W' => APP_PAPER,
+        b'F' => APP_FOLD,
+        b'S' => APP_SHADOW,
+        _ => 0,
+    }
+}
+
+/// Renders the handcrafted Pixel Paper Brush application icon at `size` × `size` pixels.
+/// Returns straight-alpha `0xAARRGGBB` pixels, top row first, with razor-sharp
+/// nearest-neighbor pixel-art scaling (using a dedicated 16×16 master grid below 32 px
+/// and the 32×32 master grid at 32 px and above).
+pub fn render_app_icon(size: u32) -> Vec<u32> {
+    if size == 0 {
+        return Vec::new();
+    }
+    let (grid, dim): (&[&str], u32) = if size < 32 {
+        (&APP_GRID_16, 16)
+    } else {
+        (&APP_GRID_32, 32)
+    };
+    let mut out = Vec::with_capacity((size * size) as usize);
+    for y in 0..size {
+        let src_y = ((y * dim) / size) as usize;
+        let row = grid[src_y].as_bytes();
+        for x in 0..size {
+            let src_x = ((x * dim) / size) as usize;
+            out.push(app_pixel(row[src_x]));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,5 +369,75 @@ mod tests {
         assert!(m.set_paused(false));
         assert!(!m.step(MORPH_MS / 4));
         assert_eq!(m.pos(), 0.0);
+    }
+
+    #[test]
+    fn app_icon_grids_are_exact_dimensions() {
+        assert_eq!(APP_GRID_32.len(), 32);
+        for (y, row) in APP_GRID_32.iter().enumerate() {
+            assert_eq!(row.len(), 32, "32×32 row {y} length mismatch");
+        }
+        assert_eq!(APP_GRID_16.len(), 16);
+        for (y, row) in APP_GRID_16.iter().enumerate() {
+            assert_eq!(row.len(), 16, "16×16 row {y} length mismatch");
+        }
+    }
+
+    #[test]
+    fn app_icon_renders_exact_pixel_counts_for_all_ico_sizes() {
+        for s in [16, 20, 24, 32, 40, 48, 64, 256] {
+            assert_eq!(render_app_icon(s).len(), (s * s) as usize);
+        }
+    }
+
+    #[test]
+    fn app_icon_32_has_pixel_rounded_corners_unbroken_border_and_play_mark() {
+        let px = render_app_icon(32);
+        let at = |x: usize, y: usize| px[y * 32 + x];
+
+        // Transparent stepped pixel-rounded corners outside the sheet.
+        for (x, y) in [(0, 0), (31, 0), (0, 31), (31, 31), (5, 2), (6, 2), (5, 3), (5, 28), (5, 29), (6, 29), (26, 28), (26, 29), (25, 29)] {
+            assert_eq!(at(x, y), 0, "({x}, {y}) must be transparent");
+        }
+
+        // Unbroken dark-charcoal border on straight edges & stepped rounded corners.
+        for x in 7..=19 {
+            assert_eq!(at(x, 2), APP_INK, "top border at ({x}, 2)");
+        }
+        for y in 4..=27 {
+            assert_eq!(at(5, y), APP_INK, "left border at (5, {y})");
+        }
+        for x in 7..=24 {
+            assert_eq!(at(x, 29), APP_INK, "bottom border at ({x}, 29)");
+        }
+        for y in 9..=27 {
+            assert_eq!(at(26, y), APP_INK, "right border at (26, {y})");
+        }
+        for (x, y) in [(6, 3), (6, 4), (6, 27), (6, 28), (25, 27), (25, 28)] {
+            assert_eq!(at(x, y), APP_INK, "stepped rounded corner at ({x}, {y})");
+        }
+
+        // Warm cream paper & warm stone folded corner.
+        assert_eq!(at(10, 6), APP_PAPER, "cream paper interior");
+        assert_eq!(at(12, 26), APP_PAPER, "clean cream lower paper");
+        assert_eq!(at(21, 6), APP_FOLD, "folded corner fill");
+
+        // Bold centered dark-charcoal play triangle.
+        assert_eq!(at(13, 13), APP_INK, "play triangle top vertex");
+        assert_eq!(at(16, 18), APP_INK, "play triangle center");
+        assert_eq!(at(23, 18), APP_INK, "play triangle right tip");
+        assert_eq!(at(13, 23), APP_INK, "play triangle bottom vertex");
+    }
+
+    #[test]
+    fn app_icon_16_preserves_rounded_corners_and_play_mark_at_small_sizes() {
+        for size in [16u32, 20, 24] {
+            let px = render_app_icon(size);
+            assert_eq!(px[0], 0, "size {size}: top-left corner must be transparent");
+            assert_eq!(px[(size * size - 1) as usize], 0, "size {size}: bottom-right corner must be transparent");
+            assert!(px.contains(&APP_INK), "size {size}: missing dark ink");
+            assert!(px.contains(&APP_PAPER), "size {size}: missing cream paper");
+            assert!(px.contains(&APP_FOLD), "size {size}: missing folded corner");
+        }
     }
 }

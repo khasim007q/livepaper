@@ -6,12 +6,13 @@ use crate::ui_model::{MonitorStatus, MonitorView, monitor_label};
 use livepaper_core::config::FitMode;
 use livepaper_core::geometry::Rect;
 use livepaper_core::history::HistoryView;
+use livepaper_core::icon;
 use livepaper_core::telemetry::RecordMode;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
@@ -137,7 +138,157 @@ pub const ANIM_MS: u32 = 66;
 const ANIM_TIMER: usize = 1;
 /// Delivers [`State::queued`].
 const WM_QUEUED_EVENTS: u32 = WM_APP + 1;
+const BTN_SUBCLASS_ID: usize = 2;
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF(((b as u32) << 16) | ((g as u32) << 8) | (r as u32))
+}
+
+/// Cohesive Warm Sunset Pixel palette for both Dark Mode and Light Mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Theme {
+    canvas: COLORREF,
+    surface: COLORREF,
+    border: COLORREF,
+    divider: COLORREF,
+    text_primary: COLORREF,
+    text_secondary: COLORREF,
+    text_disabled: COLORREF,
+    accent: COLORREF,
+    accent_hover: COLORREF,
+    accent_pressed: COLORREF,
+    accent_text: COLORREF,
+    amber: COLORREF,
+    banner_bg: COLORREF,
+    banner_border: COLORREF,
+    btn_bg: COLORREF,
+    btn_hover: COLORREF,
+    btn_pressed: COLORREF,
+    btn_border: COLORREF,
+    seg_track: COLORREF,
+    seg_active: COLORREF,
+    quit_hover_bg: COLORREF,
+    quit_hover_border: COLORREF,
+    quit_hover_text: COLORREF,
+}
+
+impl Theme {
+    const fn for_mode(dark: bool) -> Self {
+        if dark {
+            Self {
+                canvas: rgb(0x17, 0x17, 0x1B),
+                surface: rgb(0x20, 0x20, 0x26),
+                border: rgb(0x31, 0x31, 0x3B),
+                divider: rgb(0x2B, 0x2B, 0x34),
+                text_primary: rgb(0xF5, 0xF3, 0xEE),
+                text_secondary: rgb(0xA1, 0xA0, 0xA8),
+                text_disabled: rgb(0x63, 0x62, 0x6B),
+                accent: rgb(0xE8, 0x54, 0x3E),
+                accent_hover: rgb(0xF2, 0x67, 0x52),
+                accent_pressed: rgb(0xC9, 0x43, 0x30),
+                accent_text: rgb(0xFF, 0xFF, 0xFF),
+                amber: rgb(0xF2, 0xA7, 0x3B),
+                banner_bg: rgb(0x2C, 0x24, 0x1C),
+                banner_border: rgb(0x5E, 0x45, 0x24),
+                btn_bg: rgb(0x29, 0x29, 0x31),
+                btn_hover: rgb(0x34, 0x34, 0x3F),
+                btn_pressed: rgb(0x23, 0x23, 0x2B),
+                btn_border: rgb(0x3A, 0x3A, 0x46),
+                seg_track: rgb(0x1B, 0x1B, 0x21),
+                seg_active: rgb(0x39, 0x39, 0x47),
+                quit_hover_bg: rgb(0x36, 0x22, 0x24),
+                quit_hover_border: rgb(0x8F, 0x3A, 0x34),
+                quit_hover_text: rgb(0xF5, 0x89, 0x7A),
+            }
+        } else {
+            Self {
+                canvas: rgb(0xF6, 0xF2, 0xEA),
+                surface: rgb(0xFF, 0xFF, 0xFF),
+                border: rgb(0xDE, 0xD7, 0xCB),
+                divider: rgb(0xEA, 0xE4, 0xDA),
+                text_primary: rgb(0x1B, 0x1A, 0x22),
+                text_secondary: rgb(0x64, 0x61, 0x6B),
+                text_disabled: rgb(0xA6, 0xA1, 0xA9),
+                accent: rgb(0xDC, 0x48, 0x32),
+                accent_hover: rgb(0xE8, 0x54, 0x3E),
+                accent_pressed: rgb(0xB8, 0x38, 0x25),
+                accent_text: rgb(0xFF, 0xFF, 0xFF),
+                amber: rgb(0xD9, 0x8E, 0x23),
+                banner_bg: rgb(0xFD, 0xF4, 0xE3),
+                banner_border: rgb(0xE8, 0xC6, 0x8B),
+                btn_bg: rgb(0xEF, 0xEA, 0xE0),
+                btn_hover: rgb(0xE5, 0xDF, 0xD2),
+                btn_pressed: rgb(0xDB, 0xD4, 0xC6),
+                btn_border: rgb(0xD3, 0xCB, 0xBD),
+                seg_track: rgb(0xE9, 0xE3, 0xD7),
+                seg_active: rgb(0xFF, 0xFF, 0xFF),
+                quit_hover_bg: rgb(0xFA, 0xE8, 0xE5),
+                quit_hover_border: rgb(0xDC, 0x48, 0x32),
+                quit_hover_text: rgb(0xB8, 0x38, 0x25),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ThemeBrushes {
+    canvas: HBRUSH,
+    surface: HBRUSH,
+    banner: HBRUSH,
+}
+
+impl ThemeBrushes {
+    unsafe fn delete(self) {
+        unsafe {
+            for b in [self.canvas, self.surface, self.banner] {
+                if !b.is_invalid() {
+                    let _ = DeleteObject(b.into());
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ThemeFonts {
+    body: HFONT,
+    semibold: HFONT,
+    brand: HFONT,
+    section: HFONT,
+}
+
+impl ThemeFonts {
+    unsafe fn delete(self) {
+        unsafe {
+            for f in [self.body, self.semibold, self.brand, self.section] {
+                if !f.is_invalid() {
+                    let _ = DeleteObject(f.into());
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct IconBitmaps {
+    header: HBITMAP,
+    header_size: i32,
+    empty: HBITMAP,
+    empty_size: i32,
+}
+
+impl IconBitmaps {
+    unsafe fn delete(self) {
+        unsafe {
+            for bm in [self.header, self.empty] {
+                if !bm.is_invalid() {
+                    let _ = DeleteObject(bm.into());
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Controls {
@@ -204,24 +355,279 @@ impl Controls {
         ]
     }
 
-    fn push_buttons(&self) -> [HWND; 15] {
+    fn owner_drawn(&self) -> [(HWND, i32); 17] {
         [
-            self.banner_apply,
-            self.fit_fill,
-            self.fit_fit,
-            self.clear,
-            self.pause,
-            self.tab_wallpapers,
-            self.tab_settings,
-            self.previews,
-            self.list_btn,
-            self.choose,
-            self.btn_check_update,
-            self.btn_apply_update,
-            self.btn_telem_toggle,
-            self.btn_telem_folder,
-            self.btn_quit,
+            (self.banner_apply, ID_BANNER_APPLY),
+            (self.fit_fill, ID_FIT_FILL),
+            (self.fit_fit, ID_FIT_FIT),
+            (self.clear, ID_CLEAR),
+            (self.pause, ID_PAUSE),
+            (self.tab_wallpapers, ID_TAB_WALLPAPERS),
+            (self.tab_settings, ID_TAB_SETTINGS),
+            (self.previews, ID_PREVIEWS),
+            (self.list_btn, ID_LIST),
+            (self.choose, ID_CHOOSE),
+            (self.chk_autostart, ID_CHK_AUTOSTART),
+            (self.chk_autoupdate, ID_CHK_AUTOUPDATE),
+            (self.btn_check_update, ID_BTN_CHECK_UPDATE),
+            (self.btn_apply_update, ID_BTN_APPLY_UPDATE),
+            (self.btn_telem_toggle, ID_BTN_TELEM_TOGGLE),
+            (self.btn_telem_folder, ID_BTN_TELEM_FOLDER),
+            (self.btn_quit, ID_BTN_QUIT),
         ]
+    }
+}
+
+/// Shared layout geometry computed once per size/DPI/banner state for both `layout()`
+/// and `paint()` so painted surfaces and child controls align with equal edges.
+#[derive(Clone, Copy, Debug)]
+struct LayoutRects {
+    header: RECT,
+    header_icon: RECT,
+    brand_title: RECT,
+    tab_wallpapers: RECT,
+    tab_settings: RECT,
+    pause: RECT,
+
+    banner_card: RECT,
+    banner_text: RECT,
+    banner_apply: RECT,
+
+    // Wallpapers tab
+    monitor_combo: RECT,
+    fit_fill: RECT,
+    fit_fit: RECT,
+    clear: RECT,
+    previews: RECT,
+    list_btn: RECT,
+    choose: RECT,
+    status_text: RECT,
+    wp_card: RECT,
+    list: RECT,
+    empty_icon: RECT,
+    empty_text: RECT,
+
+    // Settings tab
+    card1: RECT,
+    card1_heading: RECT,
+    chk_autostart: RECT,
+    chk_autoupdate: RECT,
+    card1_divider_y: i32,
+    update_status: RECT,
+    btn_check_update: RECT,
+    btn_apply_update: RECT,
+
+    card2: RECT,
+    card2_heading: RECT,
+    telem_combo: RECT,
+    btn_telem_toggle: RECT,
+    btn_telem_folder: RECT,
+    card2_divider_y: i32,
+    hw_info: RECT,
+
+    footer_y: i32,
+    tray_hint: RECT,
+    btn_quit: RECT,
+}
+
+fn rect_xywh(x: i32, y: i32, w: i32, h: i32) -> RECT {
+    RECT { left: x, top: y, right: x + w.max(0), bottom: y + h.max(0) }
+}
+
+fn compute_layout(rc: RECT, dpi: u32, has_banner: bool) -> LayoutRects {
+    let m = scale(20, dpi);
+    let g = scale(8, dpi);
+    let bh = scale(32, dpi);
+    let cw = (rc.right - 2 * m).max(0);
+
+    // Top Header Band
+    let header_h = scale(56, dpi);
+    let header = RECT { left: 0, top: 0, right: rc.right, bottom: header_h };
+    let icon_sz = scale(32, dpi);
+    let header_icon = rect_xywh(m, (header_h - icon_sz) / 2, icon_sz, icon_sz);
+    let brand_x = header_icon.right + scale(10, dpi);
+    let brand_w = scale(88, dpi);
+    let brand_title = rect_xywh(brand_x, 0, brand_w, header_h - 1);
+
+    let tabs_x = brand_title.right + scale(18, dpi);
+    let tab_wp_w = scale(96, dpi);
+    let tab_st_w = scale(80, dpi);
+    let tab_wallpapers = rect_xywh(tabs_x, 0, tab_wp_w, header_h - 1);
+    let tab_settings = rect_xywh(tabs_x + tab_wp_w + scale(4, dpi), 0, tab_st_w, header_h - 1);
+
+    let pause_w = scale(88, dpi);
+    let pause = rect_xywh((rc.right - m - pause_w).max(tab_settings.right + g), (header_h - bh) / 2, pause_w, bh);
+
+    // Optional Update Ready Banner
+    let mut y = header_h + scale(14, dpi);
+    let (banner_card, banner_text, banner_apply) = if has_banner {
+        let ban_h = scale(44, dpi);
+        let pad_x = scale(14, dpi);
+        let card = rect_xywh(m, y, cw, ban_h);
+        let btn_w = scale(144, dpi);
+        let btn_h = scale(28, dpi);
+        let bx = (card.right - pad_x - btn_w).max(card.left + pad_x);
+        let by = card.top + (ban_h - btn_h) / 2;
+        let btxt = rect_xywh(card.left + pad_x, card.top + scale(2, dpi), (bx - card.left - pad_x - g).max(0), ban_h - scale(4, dpi));
+        let bbtn = rect_xywh(bx, by, btn_w, btn_h);
+        y = card.bottom + scale(14, dpi);
+        (card, btxt, bbtn)
+    } else {
+        (RECT::default(), RECT::default(), RECT::default())
+    };
+
+    // Wallpapers tab — unified control bar with equal left/right margins
+    let choose_w = scale(168, dpi);
+    let prev_w = scale(80, dpi);
+    let list_bw = scale(56, dpi);
+    let seg_gap = scale(10, dpi);
+    let choose_x = (rc.right - m - choose_w).max(m);
+    let list_bx = (choose_x - seg_gap - list_bw).max(m);
+    let prev_x = (list_bx - prev_w).max(m);
+
+    let fill_w = scale(48, dpi);
+    let fit_w = scale(44, dpi);
+    let clear_w = scale(58, dpi);
+    let left_fixed = g + fill_w + fit_w + g + clear_w + seg_gap;
+    let combo_w = (prev_x - m - left_fixed).clamp(scale(130, dpi), scale(236, dpi));
+    let combo_y = y + scale(4, dpi);
+    let monitor_combo = rect_xywh(m, combo_y, combo_w, scale(220, dpi));
+    let mut x = m + combo_w + g;
+    let fit_fill = rect_xywh(x, y, fill_w, bh);
+    x += fill_w;
+    let fit_fit = rect_xywh(x, y, fit_w, bh);
+    x += fit_w + g;
+    let clear = rect_xywh(x, y, clear_w, bh);
+
+    let previews = rect_xywh(prev_x, y, prev_w, bh);
+    let list_btn = rect_xywh(list_bx, y, list_bw, bh);
+    let choose = rect_xywh(choose_x, y, choose_w, bh);
+
+    // Subtle status strip
+    let status_y = y + bh + scale(8, dpi);
+    let status_h = scale(20, dpi);
+    let status_text = rect_xywh(m, status_y, cw, status_h);
+
+    // Framed Canvas Card
+    let wp_card_top = status_y + status_h + scale(8, dpi);
+    let wp_card = RECT {
+        left: m,
+        top: wp_card_top,
+        right: (rc.right - m).max(m),
+        bottom: (rc.bottom - m).max(wp_card_top),
+    };
+    let inset = scale(6, dpi);
+    let list = RECT {
+        left: wp_card.left + inset,
+        top: wp_card.top + inset,
+        right: (wp_card.right - inset).max(wp_card.left + inset),
+        bottom: (wp_card.bottom - inset).max(wp_card.top + inset),
+    };
+    let empty_sz = scale(64, dpi);
+    let empty_text_h = scale(28, dpi);
+    let empty_gap = scale(14, dpi);
+    let empty_block_h = empty_sz + empty_gap + empty_text_h;
+    let card_h = (wp_card.bottom - wp_card.top).max(0);
+    let empty_top = wp_card.top + ((card_h - empty_block_h) / 2).max(scale(12, dpi));
+    let card_cx = wp_card.left + (wp_card.right - wp_card.left) / 2;
+    let empty_icon = rect_xywh(card_cx - empty_sz / 2, empty_top, empty_sz, empty_sz);
+    let empty_text = rect_xywh(
+        wp_card.left + scale(20, dpi),
+        empty_icon.bottom + empty_gap,
+        (wp_card.right - wp_card.left - scale(40, dpi)).max(0),
+        empty_text_h,
+    );
+
+    // Settings tab — elevated surface cards + bottom footer bar
+    let pad_x = scale(18, dpi);
+    let pad_y = scale(14, dpi);
+    let head_h = scale(16, dpi);
+    let chk_h = scale(26, dpi);
+    let inner_w = (cw - 2 * pad_x).max(0);
+
+    let card1_top = y;
+    let card1_heading = rect_xywh(m + pad_x, card1_top + pad_y, inner_w, head_h);
+    let chk_autostart = rect_xywh(m + pad_x, card1_heading.bottom + scale(10, dpi), inner_w, chk_h);
+    let chk_autoupdate = rect_xywh(m + pad_x, chk_autostart.bottom + scale(6, dpi), inner_w, chk_h);
+    let card1_divider_y = chk_autoupdate.bottom + scale(12, dpi);
+    let upd_y = card1_divider_y + scale(12, dpi);
+    let apply_w = scale(144, dpi);
+    let check_w = scale(140, dpi);
+    let (btn_apply_update, check_x) = if has_banner {
+        let ax = (m + cw - pad_x - apply_w).max(m + pad_x);
+        (rect_xywh(ax, upd_y, apply_w, bh), (ax - g - check_w).max(m + pad_x))
+    } else {
+        (RECT::default(), (m + cw - pad_x - check_w).max(m + pad_x))
+    };
+    let btn_check_update = rect_xywh(check_x, upd_y, check_w, bh);
+    let update_status = rect_xywh(m + pad_x, upd_y, (check_x - (m + pad_x) - g).max(0), bh);
+    let card1 = RECT { left: m, top: card1_top, right: m + cw, bottom: upd_y + bh + pad_y };
+
+    // Footer bar (bottom aligned, equal edges)
+    let footer_h = scale(54, dpi);
+    let footer_y = (rc.bottom - footer_h).max(card1.bottom + scale(128, dpi));
+    let quit_w = scale(126, dpi);
+    let quit_x = (rc.right - m - quit_w).max(m);
+    let quit_y = footer_y + (footer_h - bh) / 2;
+    let btn_quit = rect_xywh(quit_x, quit_y, quit_w, bh);
+    let tray_hint = rect_xywh(m, quit_y, (quit_x - m - g).max(0), bh);
+
+    // Card 2: TELEMETRY & HARDWARE
+    let card2_top = card1.bottom + scale(14, dpi);
+    let card2_bottom = (footer_y - scale(14, dpi)).max(card2_top + scale(112, dpi));
+    let card2 = RECT { left: m, top: card2_top, right: m + cw, bottom: card2_bottom };
+    let card2_heading = rect_xywh(m + pad_x, card2_top + pad_y, inner_w, head_h);
+    let telem_y = card2_heading.bottom + scale(10, dpi);
+    let telem_cw = scale(200, dpi);
+    let telem_tw = scale(140, dpi);
+    let telem_fw = scale(168, dpi);
+    let telem_combo = rect_xywh(m + pad_x, telem_y + scale(4, dpi), telem_cw, scale(200, dpi));
+    let btn_telem_toggle = rect_xywh(m + pad_x + telem_cw + g, telem_y, telem_tw, bh);
+    let btn_telem_folder = rect_xywh((card2.right - pad_x - telem_fw).max(btn_telem_toggle.right + g), telem_y, telem_fw, bh);
+    let card2_divider_y = telem_y + bh + scale(12, dpi);
+    let hw_top = card2_divider_y + scale(10, dpi);
+    let hw_info = rect_xywh(m + pad_x, hw_top, inner_w, (card2.bottom - pad_y - hw_top).max(scale(32, dpi)));
+
+    LayoutRects {
+        header,
+        header_icon,
+        brand_title,
+        tab_wallpapers,
+        tab_settings,
+        pause,
+        banner_card,
+        banner_text,
+        banner_apply,
+        monitor_combo,
+        fit_fill,
+        fit_fit,
+        clear,
+        previews,
+        list_btn,
+        choose,
+        status_text,
+        wp_card,
+        list,
+        empty_icon,
+        empty_text,
+        card1,
+        card1_heading,
+        chk_autostart,
+        chk_autoupdate,
+        card1_divider_y,
+        update_status,
+        btn_check_update,
+        btn_apply_update,
+        card2,
+        card2_heading,
+        telem_combo,
+        btn_telem_toggle,
+        btn_telem_folder,
+        card2_divider_y,
+        hw_info,
+        footer_y,
+        tray_hint,
+        btn_quit,
     }
 }
 
@@ -230,6 +636,7 @@ struct State {
     c: Controls,
     tab: WindowTab,
     snap: ManagerSnapshot,
+    active_fit: Option<FitMode>,
     combo_targets: Vec<Target>,
     combo_labels: Vec<String>,
     telem_modes: Vec<RecordMode>,
@@ -237,9 +644,11 @@ struct State {
     on_event: Rc<dyn Fn(WindowEvent)>,
     /// The current view's image list (big tiles in Previews, small stills in List).
     images: Option<HIMAGELIST>,
-    font: HFONT,
+    fonts: ThemeFonts,
     dark: bool,
-    background: HBRUSH,
+    brushes: ThemeBrushes,
+    icons: IconBitmaps,
+    hovered_btn: Option<i32>,
     /// The control that had the keyboard focus when the window was last deactivated.
     focus: Option<HWND>,
     /// Present only while the tiles move.
@@ -607,8 +1016,76 @@ fn show(h: HWND, visible: bool) {
     }
 }
 
-fn set_checked(h: HWND, checked: bool) {
-    send(h, BM_SETCHECK, if checked { BST_CHECKED.0 } else { BST_UNCHECKED.0 } as usize, 0);
+fn move_rect(h: HWND, r: RECT) {
+    unsafe {
+        let _ = MoveWindow(h, r.left, r.top, (r.right - r.left).max(0), (r.bottom - r.top).max(0), true);
+    }
+}
+
+fn invalidate(h: HWND) {
+    unsafe {
+        let _ = InvalidateRect(Some(h), None, false);
+    }
+}
+
+/// Renders the pixel-art application icon composited onto `bg` into a 32-bit DIB bitmap.
+/// Uses pure GDI `BitBlt` (no `AlphaBlend`/`msimg32.dll` import).
+fn make_icon_bitmap(size: i32, bg: COLORREF) -> HBITMAP {
+    let size = size.max(1);
+    let Some((bm, dst)) = (unsafe { dib(size, size) }) else {
+        return HBITMAP::default();
+    };
+    let src = icon::render_app_icon(size as u32);
+    let bg_r = bg.0 & 0xFF;
+    let bg_g = (bg.0 >> 8) & 0xFF;
+    let bg_b = (bg.0 >> 16) & 0xFF;
+    for (i, &px) in src.iter().enumerate() {
+        let a = px >> 24;
+        let r = (px >> 16) & 0xFF;
+        let g = (px >> 8) & 0xFF;
+        let b = px & 0xFF;
+        let (or, og, ob) = if a == 255 {
+            (r, g, b)
+        } else if a == 0 {
+            (bg_r, bg_g, bg_b)
+        } else {
+            let inv = 255 - a;
+            ((r * a + bg_r * inv + 127) / 255, (g * a + bg_g * inv + 127) / 255, (b * a + bg_b * inv + 127) / 255)
+        };
+        let off = i * 4;
+        dst[off] = ob as u8;
+        dst[off + 1] = og as u8;
+        dst[off + 2] = or as u8;
+        dst[off + 3] = 0xFF;
+    }
+    bm
+}
+
+/// Rebuilds the cached header (32 px scaled) and empty-state (64 px scaled) icon bitmaps
+/// for the current theme surface colour and DPI.
+fn rebuild_icons() {
+    let Some((hwnd, dark, old)) = with_state(|s| (s.hwnd, s.dark, s.icons)) else {
+        return;
+    };
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let theme = Theme::for_mode(dark);
+    let header_size = scale(32, dpi);
+    let empty_size = scale(64, dpi);
+    let icons = IconBitmaps {
+        header: make_icon_bitmap(header_size, theme.surface),
+        header_size,
+        empty: make_icon_bitmap(empty_size, theme.surface),
+        empty_size,
+    };
+    if with_state(|s| s.icons = icons).is_some() {
+        unsafe {
+            old.delete();
+        }
+    } else {
+        unsafe {
+            icons.delete();
+        }
+    }
 }
 
 /// The system's app theme (Settings › Personalization › Colors › app mode).
@@ -634,12 +1111,18 @@ fn create(work: Rect, snap: ManagerSnapshot, on_event: Box<dyn Fn(WindowEvent)>)
         let icc = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES };
         let _ = InitCommonControlsEx(&icc);
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        let sm_cx = GetSystemMetrics(SM_CXSMICON).max(16);
+        let sm_cy = GetSystemMetrics(SM_CYSMICON).max(16);
+        let h_icon_sm = LoadImageW(Some(instance), PCWSTR(1 as _), IMAGE_ICON, sm_cx, sm_cy, LR_DEFAULTCOLOR)
+            .map(|h| HICON(h.0))
+            .unwrap_or_default();
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wndproc),
             hInstance: instance,
             hIcon: LoadIconW(Some(instance), PCWSTR(1 as _)).unwrap_or_default(),
+            hIconSm: h_icon_sm,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             lpszClassName: CLASS,
             ..Default::default()
@@ -650,7 +1133,7 @@ fn create(work: Rect, snap: ManagerSnapshot, on_event: Box<dyn Fn(WindowEvent)>)
         let (mut dpi, mut dpi_y) = (96u32, 96u32);
         let _ = GetDpiForMonitor(MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
         let dpi = dpi.max(96);
-        let w = scale(860, dpi).min(work.right - work.left);
+        let w = scale(880, dpi).min(work.right - work.left);
         let h = scale(640, dpi).min(work.bottom - work.top);
         let hwnd = CreateWindowExW(
             WS_EX_CONTROLPARENT,
@@ -670,29 +1153,27 @@ fn create(work: Rect, snap: ManagerSnapshot, on_event: Box<dyn Fn(WindowEvent)>)
             let child = |class: PCWSTR, text: &str, style: WINDOW_STYLE, id: i32| {
                 CreateWindowExW(WINDOW_EX_STYLE(0), class, &HSTRING::from(text), WS_CHILD | style, 0, 0, 0, 0, Some(hwnd), Some(HMENU(id as _)), Some(instance), None)
             };
-            let push_btn = WINDOW_STYLE(BS_PUSHBUTTON as u32);
-            let push_radio = WINDOW_STYLE((BS_AUTORADIOBUTTON | BS_PUSHLIKE) as u32);
-            let checkbox = WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP;
+            let owner_btn = WINDOW_STYLE(BS_OWNERDRAW as u32);
             let combo = WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP;
 
             // Update banner (hidden until update_ready_version is Some)
             let banner_text = child(w!("STATIC"), "", WINDOW_STYLE(SS_SINGLELINE_ELLIPSIS), ID_BANNER_TEXT)?;
-            let banner_apply = child(w!("BUTTON"), "Restart to update", push_btn | WS_TABSTOP | WS_GROUP, ID_BANNER_APPLY)?;
+            let banner_apply = child(w!("BUTTON"), "Restart to update", owner_btn | WS_TABSTOP | WS_GROUP, ID_BANNER_APPLY)?;
 
-            // Top control bar
+            // Top header navigation & global pause
+            let tab_wallpapers = child(w!("BUTTON"), "Wallpapers", owner_btn | WS_VISIBLE | WS_TABSTOP | WS_GROUP, ID_TAB_WALLPAPERS)?;
+            let tab_settings = child(w!("BUTTON"), "Settings", owner_btn | WS_VISIBLE | WS_TABSTOP, ID_TAB_SETTINGS)?;
+            let pause = child(w!("BUTTON"), "Pause", owner_btn | WS_VISIBLE | WS_TABSTOP | WS_GROUP, ID_PAUSE)?;
+
+            // Wallpapers tab controls
             let monitor_combo = child(w!("COMBOBOX"), "", combo | WS_VISIBLE | WS_GROUP, ID_MONITOR_COMBO)?;
-            let fit_fill = child(w!("BUTTON"), "Fill", push_radio | WS_VISIBLE | WS_TABSTOP | WS_GROUP, ID_FIT_FILL)?;
-            let fit_fit = child(w!("BUTTON"), "Fit", push_radio | WS_VISIBLE, ID_FIT_FIT)?;
-            let clear = child(w!("BUTTON"), "Clear", push_btn | WS_VISIBLE | WS_TABSTOP | WS_GROUP, ID_CLEAR)?;
-            let pause = child(w!("BUTTON"), "Pause", push_btn | WS_VISIBLE | WS_TABSTOP, ID_PAUSE)?;
-            let tab_wallpapers = child(w!("BUTTON"), "Wallpapers", push_radio | WS_VISIBLE | WS_TABSTOP | WS_GROUP, ID_TAB_WALLPAPERS)?;
-            let tab_settings = child(w!("BUTTON"), "Settings", push_radio | WS_VISIBLE, ID_TAB_SETTINGS)?;
-
-            // Wallpapers tab
-            let previews = child(w!("BUTTON"), "Previews", push_radio | WS_VISIBLE | WS_TABSTOP | WS_GROUP, ID_PREVIEWS)?;
-            let list_btn = child(w!("BUTTON"), "List", push_radio | WS_VISIBLE, ID_LIST)?;
+            let fit_fill = child(w!("BUTTON"), "Fill", owner_btn | WS_VISIBLE | WS_TABSTOP | WS_GROUP, ID_FIT_FILL)?;
+            let fit_fit = child(w!("BUTTON"), "Fit", owner_btn | WS_VISIBLE | WS_TABSTOP, ID_FIT_FIT)?;
+            let clear = child(w!("BUTTON"), "Clear", owner_btn | WS_VISIBLE | WS_TABSTOP | WS_GROUP, ID_CLEAR)?;
+            let previews = child(w!("BUTTON"), "Previews", owner_btn | WS_VISIBLE | WS_TABSTOP | WS_GROUP, ID_PREVIEWS)?;
+            let list_btn = child(w!("BUTTON"), "List", owner_btn | WS_VISIBLE | WS_TABSTOP, ID_LIST)?;
+            let choose = child(w!("BUTTON"), "Choose another file…", owner_btn | WS_VISIBLE | WS_TABSTOP | WS_GROUP, ID_CHOOSE)?;
             let status_text = child(w!("STATIC"), "", WINDOW_STYLE(SS_SINGLELINE_ELLIPSIS) | WS_VISIBLE | WS_GROUP, ID_STATUS_TEXT)?;
-            let choose = child(w!("BUTTON"), "Choose another file…", push_btn | WS_VISIBLE | WS_TABSTOP | WS_GROUP, ID_CHOOSE)?;
             let lv_style = WINDOW_STYLE(LVS_SHOWSELALWAYS | LVS_SINGLESEL | LVS_SHAREIMAGELISTS | LVS_AUTOARRANGE);
             let list = child(WC_LISTVIEW, "Wallpapers", lv_style | WS_VISIBLE | WS_TABSTOP | WS_GROUP, ID_LISTVIEW)?;
             let empty = child(
@@ -703,14 +1184,14 @@ fn create(work: Rect, snap: ManagerSnapshot, on_event: Box<dyn Fn(WindowEvent)>)
             )?;
 
             // Settings tab (initially hidden)
-            let chk_autostart = child(w!("BUTTON"), "Start with Windows (minimized to tray)", checkbox | WS_GROUP, ID_CHK_AUTOSTART)?;
-            let chk_autoupdate = child(w!("BUTTON"), "Automatically download updates in the background", checkbox, ID_CHK_AUTOUPDATE)?;
+            let chk_autostart = child(w!("BUTTON"), "Start with Windows (minimized to tray)", owner_btn | WS_TABSTOP | WS_GROUP, ID_CHK_AUTOSTART)?;
+            let chk_autoupdate = child(w!("BUTTON"), "Automatically download updates in the background", owner_btn | WS_TABSTOP, ID_CHK_AUTOUPDATE)?;
             let update_status = child(w!("STATIC"), "", WINDOW_STYLE(SS_SINGLELINE_ELLIPSIS), ID_UPDATE_STATUS)?;
-            let btn_check_update = child(w!("BUTTON"), "Check for updates", push_btn | WS_TABSTOP | WS_GROUP, ID_BTN_CHECK_UPDATE)?;
-            let btn_apply_update = child(w!("BUTTON"), "Restart to update", push_btn | WS_TABSTOP, ID_BTN_APPLY_UPDATE)?;
+            let btn_check_update = child(w!("BUTTON"), "Check for updates", owner_btn | WS_TABSTOP | WS_GROUP, ID_BTN_CHECK_UPDATE)?;
+            let btn_apply_update = child(w!("BUTTON"), "Restart to update", owner_btn | WS_TABSTOP, ID_BTN_APPLY_UPDATE)?;
             let telem_combo = child(w!("COMBOBOX"), "", combo | WS_GROUP, ID_TELEM_COMBO)?;
-            let btn_telem_toggle = child(w!("BUTTON"), "Record telemetry", push_btn | WS_TABSTOP, ID_BTN_TELEM_TOGGLE)?;
-            let btn_telem_folder = child(w!("BUTTON"), "Open telemetry folder", push_btn | WS_TABSTOP, ID_BTN_TELEM_FOLDER)?;
+            let btn_telem_toggle = child(w!("BUTTON"), "Record telemetry", owner_btn | WS_TABSTOP, ID_BTN_TELEM_TOGGLE)?;
+            let btn_telem_folder = child(w!("BUTTON"), "Open telemetry folder", owner_btn | WS_TABSTOP, ID_BTN_TELEM_FOLDER)?;
             let hw_info = child(w!("STATIC"), "", WINDOW_STYLE(SS_LEFT_NOPREFIX), ID_HW_INFO)?;
             let tray_hint = child(
                 w!("STATIC"),
@@ -718,7 +1199,7 @@ fn create(work: Rect, snap: ManagerSnapshot, on_event: Box<dyn Fn(WindowEvent)>)
                 WINDOW_STYLE(SS_SINGLELINE_ELLIPSIS),
                 ID_TRAY_HINT,
             )?;
-            let btn_quit = child(w!("BUTTON"), "Quit Livepaper", push_btn | WS_TABSTOP | WS_GROUP, ID_BTN_QUIT)?;
+            let btn_quit = child(w!("BUTTON"), "Quit Livepaper", owner_btn | WS_TABSTOP | WS_GROUP, ID_BTN_QUIT)?;
 
             Ok(Controls {
                 banner_text,
@@ -757,6 +1238,9 @@ fn create(work: Rect, snap: ManagerSnapshot, on_event: Box<dyn Fn(WindowEvent)>)
             }
         };
         let _ = SetWindowSubclass(c.list, Some(list_proc), 1, 0);
+        for (btn, id) in c.owner_drawn() {
+            let _ = SetWindowSubclass(btn, Some(btn_proc), BTN_SUBCLASS_ID, id as usize);
+        }
         send(c.list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT) as isize);
         for (i, name) in ["Name", "Type", "Size", "Last used"].iter().enumerate() {
             let mut text = wide(name);
@@ -771,15 +1255,18 @@ fn create(work: Rect, snap: ManagerSnapshot, on_event: Box<dyn Fn(WindowEvent)>)
                 c,
                 tab: WindowTab::Wallpapers,
                 snap,
+                active_fit: None,
                 combo_targets: Vec::new(),
                 combo_labels: Vec::new(),
                 telem_modes: Vec::new(),
                 telem_labels: Vec::new(),
                 on_event: Rc::from(on_event),
                 images: None,
-                font: HFONT::default(),
+                fonts: ThemeFonts::default(),
                 dark,
-                background: HBRUSH::default(),
+                brushes: ThemeBrushes::default(),
+                icons: IconBitmaps::default(),
+                hovered_btn: None,
                 focus: None,
                 anim: None,
                 queued: Vec::new(),
@@ -824,31 +1311,41 @@ fn focus_default() {
     }
 }
 
-/// Font, icon spacing and column widths for the window's current DPI.
+/// Fonts, cached pixel-art icons, icon spacing and column widths for the window's current DPI.
 fn apply_metrics() {
-    let Some((hwnd, c, old)) = with_state(|s| (s.hwnd, s.c, s.font)) else {
+    let Some((hwnd, c, old_fonts)) = with_state(|s| (s.hwnd, s.c, s.fonts)) else {
         return;
     };
     unsafe {
         let dpi = GetDpiForWindow(hwnd).max(96);
         let mut ncm = NONCLIENTMETRICSW { cbSize: size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
-        let font = if SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, ncm.cbSize, Some(&mut ncm as *mut _ as _), 0, dpi).is_ok() {
-            CreateFontIndirectW(&ncm.lfMessageFont)
+        let fonts = if SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, ncm.cbSize, Some(&mut ncm as *mut _ as _), 0, dpi).is_ok() {
+            let mut lf_semi = ncm.lfMessageFont;
+            lf_semi.lfWeight = FW_SEMIBOLD.0 as i32;
+            let mut lf_brand = lf_semi;
+            lf_brand.lfHeight = -scale(16, dpi);
+            let mut lf_section = lf_semi;
+            lf_section.lfHeight = -scale(11, dpi);
+            ThemeFonts {
+                body: CreateFontIndirectW(&ncm.lfMessageFont),
+                semibold: CreateFontIndirectW(&lf_semi),
+                brand: CreateFontIndirectW(&lf_brand),
+                section: CreateFontIndirectW(&lf_section),
+            }
         } else {
-            HFONT::default()
+            ThemeFonts::default()
         };
         for h in c.all() {
-            send(h, WM_SETFONT, font.0 as usize, 1);
+            send(h, WM_SETFONT, fonts.body.0 as usize, 1);
         }
-        with_state(|s| s.font = font);
-        if !old.is_invalid() {
-            let _ = DeleteObject(old.into());
-        }
+        with_state(|s| s.fonts = fonts);
+        old_fonts.delete();
         let cx = PREVIEW_W as i32 + scale(20, dpi);
         let cy = PREVIEW_H as i32 + scale(44, dpi);
         send(c.list, LVM_SETICONSPACING, 0, ((cy as isize) << 16) | (cx as isize & 0xFFFF));
         size_columns(c.list, dpi);
     }
+    rebuild_icons();
     layout();
 }
 
@@ -860,46 +1357,45 @@ fn size_columns(list: HWND, dpi: u32) {
     }
 }
 
-/// Light or dark, following the system app theme.
+/// Light or dark, following the system app theme with our cohesive Warm Sunset Pixel palette.
 fn apply_theme() {
     let dark = apps_use_dark_theme();
-    let Some((hwnd, c, old)) = with_state(|s| {
+    let Some((hwnd, c, old_brushes)) = with_state(|s| {
         s.dark = dark;
-        (s.hwnd, s.c, s.background)
+        (s.hwnd, s.c, s.brushes)
     }) else {
         return;
     };
+    let t = Theme::for_mode(dark);
     unsafe {
-        let (bg, fg) = if dark { (COLORREF(0x0020_2020), COLORREF(0x00FF_FFFF)) } else { (COLORREF(GetSysColor(COLOR_WINDOW)), COLORREF(GetSysColor(COLOR_WINDOWTEXT))) };
-        let brush = CreateSolidBrush(bg);
-        with_state(|s| s.background = brush);
-        if !old.is_invalid() {
-            let _ = DeleteObject(old.into());
-        }
+        let brushes = ThemeBrushes {
+            canvas: CreateSolidBrush(t.canvas),
+            surface: CreateSolidBrush(t.surface),
+            banner: CreateSolidBrush(t.banner_bg),
+        };
+        with_state(|s| s.brushes = brushes);
+        old_brushes.delete();
+
         let on = BOOL::from(dark);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as _, size_of::<BOOL>() as u32);
-        let theme = if dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
+        // Windows 11 seamless titlebar matching the top header band (harmlessly ignored on Windows 10).
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &t.surface.0 as *const _ as _, size_of::<u32>() as u32);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, &t.text_primary.0 as *const _ as _, size_of::<u32>() as u32);
+
+        let list_theme = if dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
         let combo_theme = if dark { w!("DarkMode_CFD") } else { w!("Explorer") };
-        let _ = SetWindowTheme(c.list, theme, PCWSTR::null());
-        for b in c.push_buttons() {
-            let _ = SetWindowTheme(b, theme, PCWSTR::null());
-        }
+        let _ = SetWindowTheme(c.list, list_theme, PCWSTR::null());
         for cb in [c.monitor_combo, c.telem_combo] {
             let _ = SetWindowTheme(cb, combo_theme, PCWSTR::null());
         }
-        // In dark mode, clearing the checkbox visual theme lets WM_CTLCOLORSTATIC paint white label text.
-        for chk in [c.chk_autostart, c.chk_autoupdate] {
-            if dark {
-                let _ = SetWindowTheme(chk, w!(""), w!(""));
-            } else {
-                let _ = SetWindowTheme(chk, w!("Explorer"), PCWSTR::null());
-            }
-        }
         let header = HWND(send(c.list, LVM_GETHEADER, 0, 0) as _);
         let _ = SetWindowTheme(header, if dark { w!("DarkMode_ItemsView") } else { w!("ItemsView") }, PCWSTR::null());
-        send(c.list, LVM_SETBKCOLOR, 0, bg.0 as isize);
-        send(c.list, LVM_SETTEXTBKCOLOR, 0, bg.0 as isize);
-        send(c.list, LVM_SETTEXTCOLOR, 0, fg.0 as isize);
+        send(c.list, LVM_SETBKCOLOR, 0, t.surface.0 as isize);
+        send(c.list, LVM_SETTEXTBKCOLOR, 0, t.surface.0 as isize);
+        send(c.list, LVM_SETTEXTCOLOR, 0, t.text_primary.0 as isize);
+    }
+    rebuild_icons();
+    unsafe {
         let _ = InvalidateRect(Some(hwnd), None, true);
     }
 }
@@ -909,15 +1405,10 @@ struct ControlSync {
     banner_text: String,
     monitor_combo_items: Option<Vec<String>>,
     monitor_combo_sel: Option<usize>,
-    active_fit: Option<FitMode>,
     has_monitors: bool,
     has_wallpaper: bool,
     paused: bool,
-    tab: WindowTab,
-    view: HistoryView,
     status_text: String,
-    autostart: bool,
-    auto_update: bool,
     update_status_text: String,
     update_checking: bool,
     has_update_ready: bool,
@@ -976,6 +1467,7 @@ fn sync_controls() {
                 (primary.map(|m| m.fit), any_set)
             }
         };
+        s.active_fit = active_fit;
 
         // Telemetry scope combobox
         let mut telem_labels = vec!["All monitors".to_owned()];
@@ -1001,15 +1493,10 @@ fn sync_controls() {
             banner_text,
             monitor_combo_items,
             monitor_combo_sel,
-            active_fit,
             has_monitors: !s.snap.monitors.is_empty(),
             has_wallpaper,
             paused: s.snap.paused,
-            tab: s.tab,
-            view: s.snap.view,
             status_text: s.snap.status_text.clone(),
-            autostart: s.snap.autostart,
-            auto_update: s.snap.auto_update,
             update_status_text: s.snap.update_status_text.clone(),
             update_checking: s.snap.update_checking,
             has_update_ready: s.snap.update_ready_version.is_some(),
@@ -1042,8 +1529,6 @@ fn sync_controls() {
         }
 
         // 3. Fit, Clear, Choose, Pause
-        set_checked(c.fit_fill, sync.active_fit == Some(FitMode::Fill));
-        set_checked(c.fit_fit, sync.active_fit == Some(FitMode::Fit));
         unsafe {
             let _ = EnableWindow(c.fit_fill, sync.has_monitors);
             let _ = EnableWindow(c.fit_fit, sync.has_monitors);
@@ -1052,18 +1537,10 @@ fn sync_controls() {
         }
         set_text(c.pause, if sync.paused { "Resume" } else { "Pause" });
 
-        // 4. Tabs
-        set_checked(c.tab_wallpapers, sync.tab == WindowTab::Wallpapers);
-        set_checked(c.tab_settings, sync.tab == WindowTab::Settings);
-
-        // 5. Wallpapers toolbar
-        set_checked(c.previews, sync.view == HistoryView::Previews);
-        set_checked(c.list_btn, sync.view == HistoryView::List);
+        // 4. Wallpapers toolbar
         set_text(c.status_text, &sync.status_text);
 
-        // 6. Settings controls
-        set_checked(c.chk_autostart, sync.autostart);
-        set_checked(c.chk_autoupdate, sync.auto_update);
+        // 5. Settings controls
         set_text(c.update_status, &sync.update_status_text);
         set_text(c.btn_check_update, if sync.update_checking { "Checking…" } else { "Check for updates" });
         unsafe {
@@ -1071,7 +1548,7 @@ fn sync_controls() {
             let _ = EnableWindow(c.btn_apply_update, sync.has_update_ready);
         }
 
-        // 7. Telemetry scope combobox & toggle button
+        // 6. Telemetry scope combobox & toggle button
         if let Some(items) = &sync.telem_combo_items {
             let prev_sel = usize::try_from(send(c.telem_combo, CB_GETCURSEL, 0, 0)).unwrap_or(0);
             send(c.telem_combo, CB_RESETCONTENT, 0, 0);
@@ -1100,21 +1577,32 @@ fn sync_controls() {
             set_text(c.btn_telem_toggle, "Record telemetry");
         }
 
-        // 8. Hardware info
+        // 7. Hardware info
         set_text(c.hw_info, &sync.hw_summary);
+
+        // Repaint owner-drawn buttons to reflect updated active/checked/enabled states.
+        for (btn, _) in c.owner_drawn() {
+            invalidate(btn);
+        }
     }
     sync_tab_visibility();
 }
 
 /// Shows controls belonging to the active tab and hides controls for the inactive tab.
 fn sync_tab_visibility() {
-    let Some((c, tab, has_banner, empty)) = with_state(|s| (s.c, s.tab, s.snap.update_ready_version.is_some(), s.snap.items.is_empty())) else {
+    let Some((hwnd, c, tab, has_banner, empty)) =
+        with_state(|s| (s.hwnd, s.c, s.tab, s.snap.update_ready_version.is_some(), s.snap.items.is_empty()))
+    else {
         return;
     };
     show(c.banner_text, has_banner);
     show(c.banner_apply, has_banner);
 
     let wp = tab == WindowTab::Wallpapers;
+    show(c.monitor_combo, wp);
+    show(c.fit_fill, wp);
+    show(c.fit_fit, wp);
+    show(c.clear, wp);
     show(c.previews, wp);
     show(c.list_btn, wp);
     show(c.status_text, wp);
@@ -1134,114 +1622,60 @@ fn sync_tab_visibility() {
     show(c.hw_info, st);
     show(c.tray_hint, st);
     show(c.btn_quit, st);
+
+    invalidate(hwnd);
 }
 
 fn layout() {
     let Some((hwnd, c, has_banner)) = with_state(|s| (s.hwnd, s.c, s.snap.update_ready_version.is_some())) else {
         return;
     };
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let mut rc = RECT::default();
     unsafe {
-        let dpi = GetDpiForWindow(hwnd).max(96);
-        let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
-        let m = scale(12, dpi);
-        let g = scale(8, dpi);
-        let bh = scale(30, dpi);
-        let mut y = m;
-
-        // Optional Update Ready banner row
-        if has_banner {
-            let bw = scale(150, dpi);
-            let bx = (rc.right - m - bw).max(m);
-            let _ = MoveWindow(c.banner_text, m, y, (bx - m - g).max(0), bh, true);
-            let _ = MoveWindow(c.banner_apply, bx, y, bw, bh, true);
-            y += bh + g;
-        }
-
-        // Top control bar
-        let tab_wp_w = scale(96, dpi);
-        let tab_st_w = scale(84, dpi);
-        let tabs_x = (rc.right - m - tab_wp_w - tab_st_w).max(m);
-        let _ = MoveWindow(c.tab_wallpapers, tabs_x, y, tab_wp_w, bh, true);
-        let _ = MoveWindow(c.tab_settings, tabs_x + tab_wp_w, y, tab_st_w, bh, true);
-
-        let fill_w = scale(48, dpi);
-        let fit_w = scale(44, dpi);
-        let clear_w = scale(58, dpi);
-        let pause_w = scale(72, dpi);
-        let fixed_w = g + fill_w + fit_w + g + clear_w + g + pause_w + g;
-        let combo_w = (tabs_x - m - fixed_w).clamp(scale(140, dpi), scale(260, dpi));
-        let _ = MoveWindow(c.monitor_combo, m, y + scale(3, dpi), combo_w, scale(220, dpi), true);
-        let mut x = m + combo_w + g;
-        let _ = MoveWindow(c.fit_fill, x, y, fill_w, bh, true);
-        x += fill_w;
-        let _ = MoveWindow(c.fit_fit, x, y, fit_w, bh, true);
-        x += fit_w + g;
-        let _ = MoveWindow(c.clear, x, y, clear_w, bh, true);
-        x += clear_w + g;
-        let _ = MoveWindow(c.pause, x, y, pause_w, bh, true);
-        y += bh + m;
-
-        // Wallpapers tab layout
-        let prev_w = scale(88, dpi);
-        let list_bw = scale(68, dpi);
-        let choose_w = scale(172, dpi);
-        let choose_x = (rc.right - m - choose_w).max(m + prev_w + list_bw + g);
-        let _ = MoveWindow(c.previews, m, y, prev_w, bh, true);
-        let _ = MoveWindow(c.list_btn, m + prev_w, y, list_bw, bh, true);
-        let status_x = m + prev_w + list_bw + m;
-        let _ = MoveWindow(c.status_text, status_x, y, (choose_x - status_x - g).max(0), bh, true);
-        let _ = MoveWindow(c.choose, choose_x, y, choose_w, bh, true);
-
-        let list_y = y + bh + g;
-        let list_w = (rc.right - 2 * m).max(0);
-        let list_h = (rc.bottom - list_y - m).max(0);
-        let _ = MoveWindow(c.list, m, list_y, list_w, list_h, true);
-        let _ = MoveWindow(c.empty, m, list_y, list_w, list_h, true);
-
-        // Settings tab layout
-        let cw = (rc.right - 2 * m).max(0);
-        let rh = scale(26, dpi);
-        let mut sy = y + scale(4, dpi);
-        let _ = MoveWindow(c.chk_autostart, m, sy, cw, rh, true);
-        sy += rh + g;
-        let _ = MoveWindow(c.chk_autoupdate, m, sy, cw, rh, true);
-        sy += rh + m;
-
-        // Updates row
-        let apply_w = scale(140, dpi);
-        let check_w = scale(140, dpi);
-        let check_x = if has_banner {
-            let apply_x = (rc.right - m - apply_w).max(m);
-            let _ = MoveWindow(c.btn_apply_update, apply_x, sy, apply_w, bh, true);
-            (apply_x - g - check_w).max(m)
-        } else {
-            (rc.right - m - check_w).max(m)
-        };
-        let _ = MoveWindow(c.btn_check_update, check_x, sy, check_w, bh, true);
-        let _ = MoveWindow(c.update_status, m, sy, (check_x - m - g).max(0), bh, true);
-        sy += bh + m;
-
-        // Telemetry row
-        let telem_cw = scale(200, dpi);
-        let telem_tw = scale(136, dpi);
-        let telem_fw = scale(164, dpi);
-        let _ = MoveWindow(c.telem_combo, m, sy + scale(3, dpi), telem_cw, scale(200, dpi), true);
-        let _ = MoveWindow(c.btn_telem_toggle, m + telem_cw + g, sy, telem_tw, bh, true);
-        let _ = MoveWindow(c.btn_telem_folder, m + telem_cw + g + telem_tw + g, sy, telem_fw, bh, true);
-        sy += bh + m;
-
-        // Bottom row (tray hint + Quit)
-        let quit_w = scale(124, dpi);
-        let bottom_y = (rc.bottom - m - bh).max(sy + scale(48, dpi));
-        let quit_x = (rc.right - m - quit_w).max(m);
-        let _ = MoveWindow(c.tray_hint, m, bottom_y, (quit_x - m - g).max(0), bh, true);
-        let _ = MoveWindow(c.btn_quit, quit_x, bottom_y, quit_w, bh, true);
-
-        // Hardware info fills between telemetry row and bottom row
-        let hw_h = (bottom_y - sy - g).max(scale(40, dpi));
-        let _ = MoveWindow(c.hw_info, m, sy, cw, hw_h, true);
     }
+    let l = compute_layout(rc, dpi, has_banner);
+
+    // Header bar
+    move_rect(c.tab_wallpapers, l.tab_wallpapers);
+    move_rect(c.tab_settings, l.tab_settings);
+    move_rect(c.pause, l.pause);
+
+    // Optional update banner
+    if has_banner {
+        move_rect(c.banner_text, l.banner_text);
+        move_rect(c.banner_apply, l.banner_apply);
+    }
+
+    // Wallpapers tab
+    move_rect(c.monitor_combo, l.monitor_combo);
+    move_rect(c.fit_fill, l.fit_fill);
+    move_rect(c.fit_fit, l.fit_fit);
+    move_rect(c.clear, l.clear);
+    move_rect(c.previews, l.previews);
+    move_rect(c.list_btn, l.list_btn);
+    move_rect(c.choose, l.choose);
+    move_rect(c.status_text, l.status_text);
+    move_rect(c.list, l.list);
+    move_rect(c.empty, l.empty_text);
+
+    // Settings tab
+    move_rect(c.chk_autostart, l.chk_autostart);
+    move_rect(c.chk_autoupdate, l.chk_autoupdate);
+    move_rect(c.update_status, l.update_status);
+    move_rect(c.btn_check_update, l.btn_check_update);
+    if has_banner {
+        move_rect(c.btn_apply_update, l.btn_apply_update);
+    }
+    move_rect(c.telem_combo, l.telem_combo);
+    move_rect(c.btn_telem_toggle, l.btn_telem_toggle);
+    move_rect(c.btn_telem_folder, l.btn_telem_folder);
+    move_rect(c.hw_info, l.hw_info);
+    move_rect(c.tray_hint, l.tray_hint);
+    move_rect(c.btn_quit, l.btn_quit);
+
+    invalidate(hwnd);
 }
 
 fn switch_tab(tab: WindowTab) {
@@ -1255,11 +1689,8 @@ fn switch_tab(tab: WindowTab) {
     .flatten() else {
         return;
     };
-    {
-        let _guard = UpdatingGuard::enter();
-        set_checked(tab_wallpapers, tab == WindowTab::Wallpapers);
-        set_checked(tab_settings, tab == WindowTab::Settings);
-    }
+    invalidate(tab_wallpapers);
+    invalidate(tab_settings);
     sync_tab_visibility();
     layout();
     sync_animation();
@@ -1274,11 +1705,8 @@ fn apply_view(view: HistoryView, keep: Option<PathBuf>) {
         return;
     };
     let previews = view == HistoryView::Previews;
-    {
-        let _guard = UpdatingGuard::enter();
-        set_checked(previews_btn, previews);
-        set_checked(list_btn, !previews);
-    }
+    invalidate(previews_btn);
+    invalidate(list_btn);
     send(list, LVM_SETVIEW, if previews { LV_VIEW_ICON } else { LV_VIEW_DETAILS } as usize, 0);
     if !previews {
         size_columns(list, unsafe { GetDpiForWindow(list) }.max(96));
@@ -1380,7 +1808,7 @@ fn build_images(items: &[ItemView], view: HistoryView) -> HIMAGELIST {
 }
 
 fn placeholder() -> Vec<u8> {
-    [0x50u8, 0x50, 0x50, 0xFF].repeat((PREVIEW_W * PREVIEW_H) as usize)
+    [0x36u8, 0x2F, 0x2E, 0xFF].repeat((PREVIEW_W * PREVIEW_H) as usize)
 }
 
 /// A top-down 32-bit DIB section and its pixels.
@@ -1445,7 +1873,7 @@ fn opaque(px: &mut [u8]) {
     }
 }
 
-/// `▶ Playing` at the top left, `GIF` at the top right.
+/// `▶ Playing` at the top left (Sunset Coral), `GIF` at the top right (Deep Plum).
 fn draw_badges(bm: HBITMAP, item: &ItemView) {
     if !item.playing && !item.is_gif {
         return;
@@ -1473,10 +1901,10 @@ fn draw_badges(bm: HBITMAP, item: &ItemView) {
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, COLORREF(0x00FF_FFFF));
         if item.playing {
-            badge(dc, "▶ Playing", 6, false, COLORREF(0x00D4_7800));
+            badge(dc, "▶ Playing", 6, false, rgb(0xE8, 0x54, 0x3E));
         }
         if item.is_gif {
-            badge(dc, "GIF", PREVIEW_W as i32 - 6, true, COLORREF(0x0020_2020));
+            badge(dc, "GIF", PREVIEW_W as i32 - 6, true, rgb(0x4E, 0x23, 0x56));
         }
         SelectObject(dc, old_font);
         SelectObject(dc, old_bm);
@@ -1485,19 +1913,417 @@ fn draw_badges(bm: HBITMAP, item: &ItemView) {
     }
 }
 
-/// A filled label 6 px from the top; `x` is its left edge, or its right edge if `from_right`.
+/// A crisp rounded pill label 6 px from the top; `x` is its left edge, or right edge if `from_right`.
 fn badge(dc: HDC, text: &str, x: i32, from_right: bool, fill: COLORREF) {
     let t: Vec<u16> = text.encode_utf16().collect();
     unsafe {
         let mut size = SIZE::default();
         let _ = GetTextExtentPoint32W(dc, &t, &mut size);
-        let (w, h) = (size.cx + 10, size.cy + 4);
+        let (w, h) = (size.cx + 12, size.cy + 4);
         let left = if from_right { x - w } else { x };
         let r = RECT { left, top: 6, right: left + w, bottom: 6 + h };
+        fill_round_rect(dc, r, 4, fill, fill);
+        let _ = TextOutW(dc, left + 6, 8, &t);
+    }
+}
+
+/// Draws a filled rounded rectangle with a crisp 1 px border.
+unsafe fn fill_round_rect(dc: HDC, r: RECT, radius: i32, fill: COLORREF, border: COLORREF) {
+    unsafe {
         let brush = CreateSolidBrush(fill);
+        let pen = CreatePen(PS_SOLID, 1, border);
+        let old_b = SelectObject(dc, brush.into());
+        let old_p = SelectObject(dc, pen.into());
+        let d = (radius * 2).max(0);
+        let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, d, d);
+        SelectObject(dc, old_b);
+        SelectObject(dc, old_p);
+        let _ = DeleteObject(brush.into());
+        let _ = DeleteObject(pen.into());
+    }
+}
+
+/// Draws a 1 px horizontal divider line across `[left, right)` at `y`.
+unsafe fn draw_hline(dc: HDC, left: i32, right: i32, y: i32, color: COLORREF) {
+    unsafe {
+        let brush = CreateSolidBrush(color);
+        let r = RECT { left, top: y, right, bottom: y + 1 };
         FillRect(dc, &r, brush);
         let _ = DeleteObject(brush.into());
-        let _ = TextOutW(dc, left + 5, 8, &t);
+    }
+}
+
+/// Blits a cached opaque DIB bitmap (`size × size`) at `(x, y)`.
+unsafe fn blit_bitmap(dc: HDC, bm: HBITMAP, x: i32, y: i32, size: i32) {
+    if bm.is_invalid() || size <= 0 {
+        return;
+    }
+    unsafe {
+        let src = CreateCompatibleDC(Some(dc));
+        let old = SelectObject(src, bm.into());
+        let _ = BitBlt(dc, x, y, size, size, Some(src), 0, 0, SRCCOPY);
+        SelectObject(src, old);
+        let _ = DeleteDC(src);
+    }
+}
+
+/// Double-buffered parent paint: draws canvas, seamless top header band with pixel-art icon
+/// & brand title, optional amber update banner card, framed Wallpapers canvas card (with 64 px
+/// empty-state pixel-art icon when empty), or Settings surface cards & footer hairline.
+fn paint(hwnd: HWND) {
+    let Some((tab, empty, has_banner, dark, fonts, icons)) =
+        with_state(|s| (s.tab, s.snap.items.is_empty(), s.snap.update_ready_version.is_some(), s.dark, s.fonts, s.icons))
+    else {
+        return;
+    };
+    let t = Theme::for_mode(dark);
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+        if w <= 0 || h <= 0 {
+            let _ = EndPaint(hwnd, &ps);
+            return;
+        }
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let l = compute_layout(rc, dpi, has_banner);
+
+        let mem = CreateCompatibleDC(Some(hdc));
+        let bmp = CreateCompatibleBitmap(hdc, w, h);
+        let old_bmp = SelectObject(mem, bmp.into());
+
+        // 1. Canvas background
+        let canvas_b = CreateSolidBrush(t.canvas);
+        FillRect(mem, &rc, canvas_b);
+        let _ = DeleteObject(canvas_b.into());
+
+        // 2. Top header band + 1 px bottom hairline
+        let surf_b = CreateSolidBrush(t.surface);
+        FillRect(mem, &l.header, surf_b);
+        let _ = DeleteObject(surf_b.into());
+        draw_hline(mem, l.header.left, l.header.right, l.header.bottom - 1, t.border);
+
+        // Header pixel-art logo icon + brand wordmark
+        blit_bitmap(mem, icons.header, l.header_icon.left, l.header_icon.top, icons.header_size);
+        let old_f = SelectObject(mem, fonts.brand.into());
+        SetBkMode(mem, TRANSPARENT);
+        SetTextColor(mem, t.text_primary);
+        let mut title: Vec<u16> = "Livepaper".encode_utf16().collect();
+        let mut brand_r = l.brand_title;
+        let _ = DrawTextW(mem, &mut title, &mut brand_r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(mem, old_f);
+
+        // 3. Optional update-ready banner card
+        if has_banner {
+            fill_round_rect(mem, l.banner_card, scale(6, dpi), t.banner_bg, t.banner_border);
+        }
+
+        // 4. Tab-specific cards & dividers
+        let card_r = scale(8, dpi);
+        let pad_x = scale(18, dpi);
+        match tab {
+            WindowTab::Wallpapers => {
+                fill_round_rect(mem, l.wp_card, card_r, t.surface, t.border);
+                if empty {
+                    blit_bitmap(mem, icons.empty, l.empty_icon.left, l.empty_icon.top, icons.empty_size);
+                }
+            }
+            WindowTab::Settings => {
+                // Card 1: STARTUP & UPDATES
+                fill_round_rect(mem, l.card1, card_r, t.surface, t.border);
+                draw_hline(mem, l.card1.left + pad_x, l.card1.right - pad_x, l.card1_divider_y, t.divider);
+
+                // Card 2: TELEMETRY & HARDWARE
+                fill_round_rect(mem, l.card2, card_r, t.surface, t.border);
+                draw_hline(mem, l.card2.left + pad_x, l.card2.right - pad_x, l.card2_divider_y, t.divider);
+
+                // Section headings
+                let prev_f = SelectObject(mem, fonts.section.into());
+                SetTextColor(mem, t.text_secondary);
+                let mut h1: Vec<u16> = "STARTUP & UPDATES".encode_utf16().collect();
+                let mut r1 = l.card1_heading;
+                let _ = DrawTextW(mem, &mut h1, &mut r1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                let mut h2: Vec<u16> = "TELEMETRY & HARDWARE".encode_utf16().collect();
+                let mut r2 = l.card2_heading;
+                let _ = DrawTextW(mem, &mut h2, &mut r2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(mem, prev_f);
+
+                // Footer top hairline
+                draw_hline(mem, 0, rc.right, l.footer_y, t.border);
+            }
+        }
+
+        let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
+        SelectObject(mem, old_bmp);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem);
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+struct DrawSnapshot {
+    dark: bool,
+    fonts: ThemeFonts,
+    hovered: bool,
+    tab: WindowTab,
+    view: HistoryView,
+    active_fit: Option<FitMode>,
+    paused: bool,
+    recording: bool,
+    autostart: bool,
+    auto_update: bool,
+}
+
+/// Custom owner-drawn renderer for all buttons, header navigation tabs, segmented toggles,
+/// primary Sunset Coral CTAs, and crisp pixel-aligned checkboxes (dark & light mode).
+fn draw_item(dis: &DRAWITEMSTRUCT) {
+    let id = dis.CtlID as i32;
+    let Some(snap) = with_state(|s| DrawSnapshot {
+        dark: s.dark,
+        fonts: s.fonts,
+        hovered: s.hovered_btn == Some(id),
+        tab: s.tab,
+        view: s.snap.view,
+        active_fit: s.active_fit,
+        paused: s.snap.paused,
+        recording: s.snap.recording.is_some(),
+        autostart: s.snap.autostart,
+        auto_update: s.snap.auto_update,
+    }) else {
+        return;
+    };
+
+    let t = Theme::for_mode(snap.dark);
+    let dc = dis.hDC;
+    let rc = dis.rcItem;
+    let disabled = (dis.itemState.0 & ODS_DISABLED.0) != 0;
+    let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+    let focused = (dis.itemState.0 & ODS_FOCUS.0) != 0 && (dis.itemState.0 & ODS_NOFOCUSRECT.0) == 0;
+    let hovered = snap.hovered && !disabled;
+
+    unsafe {
+        let dpi = GetDpiForWindow(dis.hwndItem).max(96);
+        let mut label_buf = [0u16; 128];
+        let label_len = GetWindowTextW(dis.hwndItem, &mut label_buf) as usize;
+        let label = &mut label_buf[..label_len];
+        SetBkMode(dc, TRANSPARENT);
+
+        match id {
+            // 1. Seamless Header Navigation Tabs with crisp Sunset Coral bottom underline
+            ID_TAB_WALLPAPERS | ID_TAB_SETTINGS => {
+                let active = (id == ID_TAB_WALLPAPERS && snap.tab == WindowTab::Wallpapers)
+                    || (id == ID_TAB_SETTINGS && snap.tab == WindowTab::Settings);
+                let bg_b = CreateSolidBrush(t.surface);
+                FillRect(dc, &rc, bg_b);
+                let _ = DeleteObject(bg_b.into());
+
+                if active {
+                    let bar_h = scale(2, dpi).max(2);
+                    let inset = scale(12, dpi);
+                    let bar = RECT {
+                        left: rc.left + inset,
+                        top: rc.bottom - bar_h,
+                        right: (rc.right - inset).max(rc.left + inset),
+                        bottom: rc.bottom,
+                    };
+                    let acc_b = CreateSolidBrush(t.accent);
+                    FillRect(dc, &bar, acc_b);
+                    let _ = DeleteObject(acc_b.into());
+                } else if hovered {
+                    let pill_r = RECT {
+                        left: rc.left + scale(4, dpi),
+                        top: rc.top + scale(12, dpi),
+                        right: rc.right - scale(4, dpi),
+                        bottom: rc.bottom - scale(12, dpi),
+                    };
+                    fill_round_rect(dc, pill_r, scale(6, dpi), t.btn_bg, t.btn_bg);
+                }
+
+                let f = if active { snap.fonts.semibold } else { snap.fonts.body };
+                let old_f = SelectObject(dc, f.into());
+                SetTextColor(dc, if active || hovered { t.text_primary } else { t.text_secondary });
+                let mut tr = rc;
+                let _ = DrawTextW(dc, label, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(dc, old_f);
+            }
+
+            // 2. Crisp Pixel-Aligned Checkboxes (zero classic white box halos in Dark Mode)
+            ID_CHK_AUTOSTART | ID_CHK_AUTOUPDATE => {
+                let checked = if id == ID_CHK_AUTOSTART { snap.autostart } else { snap.auto_update };
+                let bg_b = CreateSolidBrush(t.surface);
+                FillRect(dc, &rc, bg_b);
+                let _ = DeleteObject(bg_b.into());
+
+                let box_sz = scale(16, dpi);
+                let box_y = rc.top + (rc.bottom - rc.top - box_sz) / 2;
+                let box_r = rect_xywh(rc.left, box_y, box_sz, box_sz);
+                let rad = scale(4, dpi);
+                if checked {
+                    let fill = if pressed {
+                        t.accent_pressed
+                    } else if hovered {
+                        t.accent_hover
+                    } else {
+                        t.accent
+                    };
+                    fill_round_rect(dc, box_r, rad, fill, fill);
+
+                    // Crisp white checkmark polyline
+                    let pen_w = scale(2, dpi).max(2);
+                    let pen = CreatePen(PS_SOLID, pen_w, t.accent_text);
+                    let old_p = SelectObject(dc, pen.into());
+                    let pts = [
+                        POINT { x: box_r.left + box_sz * 24 / 100, y: box_r.top + box_sz * 52 / 100 },
+                        POINT { x: box_r.left + box_sz * 44 / 100, y: box_r.top + box_sz * 72 / 100 },
+                        POINT { x: box_r.left + box_sz * 77 / 100, y: box_r.top + box_sz * 30 / 100 },
+                    ];
+                    let _ = Polyline(dc, &pts);
+                    SelectObject(dc, old_p);
+                    let _ = DeleteObject(pen.into());
+                } else {
+                    let fill = if hovered { t.btn_hover } else { t.seg_track };
+                    let bdr = if hovered { t.text_secondary } else { t.btn_border };
+                    fill_round_rect(dc, box_r, rad, fill, bdr);
+                }
+
+                let old_f = SelectObject(dc, snap.fonts.body.into());
+                SetTextColor(dc, if disabled { t.text_disabled } else { t.text_primary });
+                let mut tr = RECT { left: box_r.right + scale(10, dpi), top: rc.top, right: rc.right, bottom: rc.bottom };
+                let _ = DrawTextW(dc, label, &mut tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(dc, old_f);
+            }
+
+            // 3. Primary Sunset Coral CTAs
+            ID_CHOOSE | ID_BANNER_APPLY | ID_BTN_APPLY_UPDATE => {
+                let outer_bg = match id {
+                    ID_BANNER_APPLY => t.banner_bg,
+                    ID_BTN_APPLY_UPDATE => t.surface,
+                    _ => t.canvas,
+                };
+                let bg_b = CreateSolidBrush(outer_bg);
+                FillRect(dc, &rc, bg_b);
+                let _ = DeleteObject(bg_b.into());
+
+                let (fill, border, fg) = if disabled {
+                    (t.btn_bg, t.border, t.text_disabled)
+                } else if pressed {
+                    (t.accent_pressed, t.accent_pressed, t.accent_text)
+                } else if hovered {
+                    (t.accent_hover, t.accent_hover, t.accent_text)
+                } else {
+                    (t.accent, t.accent, t.accent_text)
+                };
+                fill_round_rect(dc, rc, scale(6, dpi), fill, border);
+                let old_f = SelectObject(dc, snap.fonts.semibold.into());
+                SetTextColor(dc, fg);
+                let mut tr = rc;
+                let _ = DrawTextW(dc, label, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(dc, old_f);
+            }
+
+            // 4. Segmented Toggle Controls (Fill/Fit, Previews/List)
+            ID_FIT_FILL | ID_FIT_FIT | ID_PREVIEWS | ID_LIST => {
+                let active = match id {
+                    ID_FIT_FILL => snap.active_fit == Some(FitMode::Fill),
+                    ID_FIT_FIT => snap.active_fit == Some(FitMode::Fit),
+                    ID_PREVIEWS => snap.view == HistoryView::Previews,
+                    ID_LIST => snap.view == HistoryView::List,
+                    _ => false,
+                };
+                let bg_b = CreateSolidBrush(t.canvas);
+                FillRect(dc, &rc, bg_b);
+                let _ = DeleteObject(bg_b.into());
+
+                let (fill, border, fg) = if disabled {
+                    (t.seg_track, t.border, t.text_disabled)
+                } else if active {
+                    (t.seg_active, t.btn_border, t.text_primary)
+                } else if pressed {
+                    (t.btn_pressed, t.btn_border, t.text_primary)
+                } else if hovered {
+                    (t.btn_hover, t.btn_border, t.text_primary)
+                } else {
+                    (t.seg_track, t.border, t.text_secondary)
+                };
+                fill_round_rect(dc, rc, scale(5, dpi), fill, border);
+
+                let f = if active { snap.fonts.semibold } else { snap.fonts.body };
+                let old_f = SelectObject(dc, f.into());
+                SetTextColor(dc, fg);
+                let mut tr = rc;
+                let _ = DrawTextW(dc, label, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(dc, old_f);
+            }
+
+            // 5. Subtle Destructive Quit Button
+            ID_BTN_QUIT => {
+                let bg_b = CreateSolidBrush(t.canvas);
+                FillRect(dc, &rc, bg_b);
+                let _ = DeleteObject(bg_b.into());
+
+                let (fill, border, fg) = if pressed || hovered {
+                    (t.quit_hover_bg, t.quit_hover_border, t.quit_hover_text)
+                } else {
+                    (t.btn_bg, t.btn_border, t.text_secondary)
+                };
+                fill_round_rect(dc, rc, scale(6, dpi), fill, border);
+                let old_f = SelectObject(dc, snap.fonts.body.into());
+                SetTextColor(dc, fg);
+                let mut tr = rc;
+                let _ = DrawTextW(dc, label, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(dc, old_f);
+            }
+
+            // 6. Standard Secondary Surface Buttons (Pause, Clear, Check updates, Telemetry)
+            _ => {
+                let outer_bg = match id {
+                    ID_PAUSE | ID_BTN_CHECK_UPDATE | ID_BTN_TELEM_TOGGLE | ID_BTN_TELEM_FOLDER => t.surface,
+                    _ => t.canvas,
+                };
+                let bg_b = CreateSolidBrush(outer_bg);
+                FillRect(dc, &rc, bg_b);
+                let _ = DeleteObject(bg_b.into());
+
+                let highlight_border = if id == ID_PAUSE && snap.paused {
+                    Some(t.amber)
+                } else if id == ID_BTN_TELEM_TOGGLE && snap.recording {
+                    Some(t.accent)
+                } else {
+                    None
+                };
+
+                let (fill, border, fg) = if disabled {
+                    (t.seg_track, t.border, t.text_disabled)
+                } else if pressed {
+                    (t.btn_pressed, highlight_border.unwrap_or(t.btn_border), t.text_primary)
+                } else if hovered {
+                    (t.btn_hover, highlight_border.unwrap_or(t.btn_border), t.text_primary)
+                } else {
+                    (t.btn_bg, highlight_border.unwrap_or(t.btn_border), t.text_primary)
+                };
+                fill_round_rect(dc, rc, scale(6, dpi), fill, border);
+                let f = if highlight_border.is_some() { snap.fonts.semibold } else { snap.fonts.body };
+                let old_f = SelectObject(dc, f.into());
+                SetTextColor(dc, fg);
+                let mut tr = rc;
+                let _ = DrawTextW(dc, label, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(dc, old_f);
+            }
+        }
+
+        // Crisp accessible focus ring when navigating with keyboard
+        if focused {
+            let inset = scale(2, dpi).max(2);
+            let fr = RECT {
+                left: rc.left + inset,
+                top: rc.top + inset,
+                right: (rc.right - inset).max(rc.left + inset),
+                bottom: (rc.bottom - inset).max(rc.top + inset),
+            };
+            let _ = DrawFocusRect(dc, &fr);
+        }
     }
 }
 
@@ -1602,14 +2428,45 @@ fn on_destroy() {
         if let Some(il) = st.images {
             let _ = ImageList_Destroy(Some(il));
         }
-        if !st.font.is_invalid() {
-            let _ = DeleteObject(st.font.into());
-        }
-        if !st.background.is_invalid() {
-            let _ = DeleteObject(st.background.into());
-        }
+        st.fonts.delete();
+        st.brushes.delete();
+        st.icons.delete();
     }
     (st.on_event)(WindowEvent::Closed);
+}
+
+/// Hover-tracking subclass for owner-drawn buttons and checkboxes.
+unsafe extern "system" fn btn_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, subclass_id: usize, data: usize) -> LRESULT {
+    let ctrl_id = data as i32;
+    unsafe {
+        match msg {
+            WM_MOUSEMOVE => {
+                if with_state(|s| s.hovered_btn) != Some(Some(ctrl_id)) {
+                    with_state(|s| s.hovered_btn = Some(ctrl_id));
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: h,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    invalidate(h);
+                }
+            }
+            WM_MOUSELEAVE => {
+                if with_state(|s| s.hovered_btn) == Some(Some(ctrl_id)) {
+                    with_state(|s| s.hovered_btn = None);
+                    invalidate(h);
+                }
+            }
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(h, Some(btn_proc), subclass_id);
+            }
+            _ => {}
+        }
+        DefSubclassProc(h, msg, wp, lp)
+    }
 }
 
 /// The list control's own messages: in dark mode its column headings get light text
@@ -1624,7 +2481,7 @@ unsafe extern "system" fn list_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, i
                     return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
                 }
                 if cd.dwDrawStage == CDDS_ITEMPREPAINT {
-                    SetTextColor(cd.hdc, COLORREF(0x00FF_FFFF));
+                    SetTextColor(cd.hdc, Theme::for_mode(true).text_primary);
                     return LRESULT(0); // CDRF_DEFAULT: draw as usual, with this colour
                 }
             }
@@ -1665,21 +2522,45 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                             }
                         }
                     }
-                    ID_FIT_FILL if code == BN_CLICKED => emit(WindowEvent::SetFit(FitMode::Fill)),
-                    ID_FIT_FIT if code == BN_CLICKED => emit(WindowEvent::SetFit(FitMode::Fit)),
+                    ID_FIT_FILL if code == BN_CLICKED => {
+                        if let Some((b1, b2)) = with_state(|s| {
+                            s.active_fit = Some(FitMode::Fill);
+                            (s.c.fit_fill, s.c.fit_fit)
+                        }) {
+                            invalidate(b1);
+                            invalidate(b2);
+                        }
+                        emit(WindowEvent::SetFit(FitMode::Fill));
+                    }
+                    ID_FIT_FIT if code == BN_CLICKED => {
+                        if let Some((b1, b2)) = with_state(|s| {
+                            s.active_fit = Some(FitMode::Fit);
+                            (s.c.fit_fill, s.c.fit_fit)
+                        }) {
+                            invalidate(b1);
+                            invalidate(b2);
+                        }
+                        emit(WindowEvent::SetFit(FitMode::Fit));
+                    }
                     ID_CLEAR if code == BN_CLICKED => emit(WindowEvent::Clear),
                     ID_PAUSE if code == BN_CLICKED => emit(WindowEvent::TogglePause),
                     ID_BANNER_APPLY | ID_BTN_APPLY_UPDATE if code == BN_CLICKED => emit(WindowEvent::ApplyUpdate),
                     ID_CHK_AUTOSTART if code == BN_CLICKED => {
-                        if let Some(chk) = with_state(|s| s.c.chk_autostart) {
-                            let checked = send(chk, BM_GETCHECK, 0, 0) as u32 == BST_CHECKED.0;
-                            emit(WindowEvent::ToggleAutostart(checked));
+                        if let Some((chk, next)) = with_state(|s| {
+                            s.snap.autostart = !s.snap.autostart;
+                            (s.c.chk_autostart, s.snap.autostart)
+                        }) {
+                            invalidate(chk);
+                            emit(WindowEvent::ToggleAutostart(next));
                         }
                     }
                     ID_CHK_AUTOUPDATE if code == BN_CLICKED => {
-                        if let Some(chk) = with_state(|s| s.c.chk_autoupdate) {
-                            let checked = send(chk, BM_GETCHECK, 0, 0) as u32 == BST_CHECKED.0;
-                            emit(WindowEvent::ToggleAutoUpdate(checked));
+                        if let Some((chk, next)) = with_state(|s| {
+                            s.snap.auto_update = !s.snap.auto_update;
+                            (s.c.chk_autoupdate, s.snap.auto_update)
+                        }) {
+                            invalidate(chk);
+                            emit(WindowEvent::ToggleAutoUpdate(next));
                         }
                     }
                     ID_BTN_CHECK_UPDATE if code == BN_CLICKED => emit(WindowEvent::CheckForUpdates),
@@ -1706,6 +2587,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     x if x == IDCANCEL.0 => close(),
                     _ => {}
                 }
+                return LRESULT(0);
+            }
+            WM_DRAWITEM => {
+                if lp.0 != 0 {
+                    draw_item(&*(lp.0 as *const DRAWITEMSTRUCT));
+                    return LRESULT(1);
+                }
+            }
+            WM_PAINT => {
+                paint(hwnd);
                 return LRESULT(0);
             }
             WM_NOTIFY => {
@@ -1753,7 +2644,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_GETMINMAXINFO => {
                 let mmi = &mut *(lp.0 as *mut MINMAXINFO);
                 let dpi = GetDpiForWindow(hwnd).max(96);
-                mmi.ptMinTrackSize = POINT { x: scale(680, dpi), y: scale(460, dpi) };
+                mmi.ptMinTrackSize = POINT { x: scale(700, dpi), y: scale(480, dpi) };
                 return LRESULT(0);
             }
             WM_DPICHANGED => {
@@ -1768,21 +2659,29 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     apply_theme();
                 }
             }
-            WM_ERASEBKGND => {
-                if let Some(brush) = with_state(|s| s.background) {
-                    let mut rc = RECT::default();
-                    let _ = GetClientRect(hwnd, &mut rc);
-                    FillRect(HDC(wp.0 as _), &rc, brush);
-                    return LRESULT(1);
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_CTLCOLORSTATIC => {
+                if let Some((dark, brushes)) = with_state(|s| (s.dark, s.brushes)) {
+                    let t = Theme::for_mode(dark);
+                    let dc = HDC(wp.0 as _);
+                    let ctrl_id = GetDlgCtrlID(HWND(lp.0 as _));
+                    let (bg, fg, brush) = match ctrl_id {
+                        ID_BANNER_TEXT => (t.banner_bg, t.text_primary, brushes.banner),
+                        ID_EMPTY | ID_UPDATE_STATUS | ID_HW_INFO => (t.surface, t.text_secondary, brushes.surface),
+                        _ => (t.canvas, t.text_secondary, brushes.canvas),
+                    };
+                    SetTextColor(dc, fg);
+                    SetBkColor(dc, bg);
+                    return LRESULT(brush.0 as isize);
                 }
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX | WM_CTLCOLOREDIT => {
-                if let Some((dark, brush)) = with_state(|s| (s.dark, s.background)) {
+            WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX | WM_CTLCOLOREDIT => {
+                if let Some((dark, brushes)) = with_state(|s| (s.dark, s.brushes)) {
+                    let t = Theme::for_mode(dark);
                     let dc = HDC(wp.0 as _);
-                    let (bg, fg) = if dark { (0x0020_2020, 0x00FF_FFFF) } else { (GetSysColor(COLOR_WINDOW), GetSysColor(COLOR_WINDOWTEXT)) };
-                    SetTextColor(dc, COLORREF(fg));
-                    SetBkColor(dc, COLORREF(bg));
-                    return LRESULT(brush.0 as isize);
+                    SetTextColor(dc, t.text_primary);
+                    SetBkColor(dc, t.surface);
+                    return LRESULT(brushes.surface.0 as isize);
                 }
             }
             WM_DESTROY => on_destroy(),
@@ -2323,5 +3222,84 @@ mod tests {
             assert!(!IsWindowEnabled(child(ID_CLEAR)).as_bool());
         }
         close();
+    }
+
+    #[test]
+    fn layout_maintains_equal_edges_and_non_overlapping_controls() {
+        for (w, h) in [(880, 640), (700, 480)] {
+            for has_banner in [false, true] {
+                let rc = RECT { left: 0, top: 0, right: w, bottom: h };
+                let l = compute_layout(rc, 96, has_banner);
+                let m = scale(20, 96);
+                assert_eq!(l.header_icon.left, m);
+                assert_eq!(l.pause.right, w - m);
+                assert_eq!(l.monitor_combo.left, m);
+                assert_eq!(l.choose.right, w - m);
+                assert_eq!(l.wp_card.left, m);
+                assert_eq!(l.wp_card.right, w - m);
+                assert_eq!(l.card1.left, m);
+                assert_eq!(l.card1.right, w - m);
+                assert_eq!(l.card2.left, m);
+                assert_eq!(l.card2.right, w - m);
+                assert_eq!(l.btn_quit.right, w - m);
+
+                // Wallpapers bar controls must not overlap left-to-right.
+                assert!(l.monitor_combo.right < l.fit_fill.left);
+                assert!(l.fit_fill.right <= l.fit_fit.left);
+                assert!(l.fit_fit.right < l.clear.left);
+                assert!(l.clear.right < l.previews.left);
+                assert!(l.previews.right <= l.list_btn.left);
+                assert!(l.list_btn.right < l.choose.left);
+
+                // Empty-state icon sits cleanly above empty-state text inside wp_card.
+                assert!(l.empty_icon.top >= l.wp_card.top);
+                assert!(l.empty_icon.bottom < l.empty_text.top);
+
+                // Settings cards never overlap vertically.
+                assert!(l.card1.bottom < l.card2.top);
+                if has_banner {
+                    assert_eq!(l.banner_card.left, m);
+                    assert_eq!(l.banner_card.right, w - m);
+                    assert!(l.banner_card.bottom < l.card1.top);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn settings_tab_hides_monitor_playback_bar_and_keeps_header_pause() {
+        let (_log, cb) = recorder();
+        open(work(), snapshot(Target::Monitor(1), items(2), HistoryView::List), false, cb).unwrap();
+
+        assert!(is_visible(ID_MONITOR_COMBO));
+        assert!(is_visible(ID_FIT_FILL));
+        assert!(is_visible(ID_FIT_FIT));
+        assert!(is_visible(ID_CLEAR));
+        assert!(is_visible(ID_PAUSE));
+
+        send(child(ID_TAB_SETTINGS), BM_CLICK, 0, 0);
+        assert!(!is_visible(ID_MONITOR_COMBO));
+        assert!(!is_visible(ID_FIT_FILL));
+        assert!(!is_visible(ID_FIT_FIT));
+        assert!(!is_visible(ID_CLEAR));
+        assert!(is_visible(ID_PAUSE));
+
+        send(child(ID_TAB_WALLPAPERS), BM_CLICK, 0, 0);
+        assert!(is_visible(ID_MONITOR_COMBO));
+        assert!(is_visible(ID_FIT_FILL));
+        assert!(is_visible(ID_FIT_FIT));
+        assert!(is_visible(ID_CLEAR));
+        assert!(is_visible(ID_PAUSE));
+        close();
+    }
+
+    #[test]
+    fn icon_bitmap_renders_composited_pixel_art() {
+        let bg = Theme::for_mode(true).surface;
+        let bm = make_icon_bitmap(32, bg);
+        assert!(!bm.is_invalid());
+        unsafe {
+            let _ = DeleteObject(bm.into());
+        }
     }
 }

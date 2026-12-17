@@ -12,23 +12,26 @@ use livepaper_core::media::sha256_file;
 use livepaper_core::paths;
 use livepaper_core::update::{
     REPO_NAME, REPO_OWNER, StagedDecision, StagedUpdate, Version, installer_silent_args,
-    parse_github_release, parse_sha256_sums, safe_installer_path, validate_staged_for_apply,
+    is_valid_sha256_hex, parse_github_release, parse_sha256_sums, safe_installer_path,
+    validate_staged_for_apply,
 };
 use std::ffi::c_void;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::Sender;
-use std::time::{SystemTime, UNIX_EPOCH};
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, LPARAM, WIN32_ERROR, WPARAM};
 use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
-    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+    ERROR_WINHTTP_HEADER_NOT_FOUND, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
+    WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_FLAG_SECURE, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2,
+    WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_OPTION_SECURE_PROTOCOLS,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetOption, WinHttpSetTimeouts,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::{HSTRING, PCWSTR, w};
@@ -37,6 +40,9 @@ const MAX_API_BYTES: usize = 1024 * 1024;
 const MAX_SUMS_BYTES: usize = 64 * 1024;
 const MAX_INSTALLER_BYTES: usize = 64 * 1024 * 1024;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
+
+const RETRY_MAX_ATTEMPTS: usize = 3;
+const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 
 const TIMEOUT_RESOLVE_MS: i32 = 10_000;
 const TIMEOUT_CONNECT_MS: i32 = 15_000;
@@ -126,13 +132,105 @@ fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
     Ok((host.to_owned(), port, path))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ErrorKind {
+    Transient,
+    Permanent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DownloadError {
+    kind: ErrorKind,
+    message: String,
+}
+
+impl DownloadError {
+    fn transient(message: impl Into<String>) -> Self {
+        Self { kind: ErrorKind::Transient, message: message.into() }
+    }
+
+    fn permanent(message: impl Into<String>) -> Self {
+        Self { kind: ErrorKind::Permanent, message: message.into() }
+    }
+}
+
+/// Computes exponential-style backoff delays for retry attempts (`+1s`, `+3s`, ... for `base_delay = 1s`).
+fn retry_backoff(base_delay: Duration, retry_index: usize) -> Duration {
+    let shift = (retry_index as u32).saturating_add(1).min(30);
+    let factor = (1u32 << shift).saturating_sub(1);
+    base_delay.saturating_mul(factor)
+}
+
+fn retry_transient_with_sleep<T>(
+    max_attempts: usize,
+    base_delay: Duration,
+    mut sleep_fn: impl FnMut(Duration),
+    mut op: impl FnMut() -> Result<T, DownloadError>,
+) -> Result<T, DownloadError> {
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                if err.kind == ErrorKind::Permanent || attempt + 1 >= attempts {
+                    return Err(err);
+                }
+                let delay = retry_backoff(base_delay, attempt);
+                if !delay.is_zero() {
+                    sleep_fn(delay);
+                }
+            }
+        }
+    }
+    unreachable!()
+}
+
+fn retry_transient<T>(
+    max_attempts: usize,
+    base_delay: Duration,
+    op: impl FnMut() -> Result<T, DownloadError>,
+) -> Result<T, DownloadError> {
+    retry_transient_with_sleep(max_attempts, base_delay, std::thread::sleep, op)
+}
+
+/// RAII guard that removes a `.part` temporary file on drop unless `.commit()` was called.
+struct PartFileGuard {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl PartFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, keep: false }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn commit(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// RAII wrapper ensuring every WinHTTP `HINTERNET` handle is closed.
 struct WinHttpHandle(*mut c_void);
 
 impl WinHttpHandle {
-    fn new(handle: *mut c_void, op: &str) -> Result<Self, String> {
+    fn new(handle: *mut c_void, op: &str) -> Result<Self, DownloadError> {
         if handle.is_null() {
-            Err(format!("{op} failed: {}", windows::core::Error::from_thread().message()))
+            Err(DownloadError::transient(format!(
+                "{op} failed: {}",
+                windows::core::Error::from_thread().message()
+            )))
         } else {
             Ok(Self(handle))
         }
@@ -149,16 +247,114 @@ impl Drop for WinHttpHandle {
     }
 }
 
-fn check_http_status(status: u32) -> Result<(), String> {
+fn classify_http_status(status: u32) -> Result<(), DownloadError> {
     match status {
         200 => Ok(()),
-        404 => Err("No releases published yet".to_owned()),
-        403 | 429 => Err("GitHub rate limit reached".to_owned()),
-        other => Err(format!("Server returned HTTP {other}")),
+        408 | 500 | 502 | 503 | 504 => Err(DownloadError::transient(format!("Server returned HTTP {status}"))),
+        404 => Err(DownloadError::permanent("No releases published yet")),
+        403 | 429 => Err(DownloadError::permanent("GitHub rate limit reached")),
+        other => Err(DownloadError::permanent(format!("Server returned HTTP {other}"))),
     }
 }
 
-fn open_configured_session() -> Result<WinHttpHandle, String> {
+#[cfg(test)]
+fn check_http_status(status: u32) -> Result<(), String> {
+    classify_http_status(status).map_err(|e| e.message)
+}
+
+fn parse_content_length_header(raw: &str) -> Result<u64, DownloadError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(DownloadError::permanent(format!("Invalid Content-Length header: {trimmed:?}")));
+    }
+    trimmed
+        .parse::<u64>()
+        .map_err(|_| DownloadError::permanent(format!("Content-Length header out of range: {trimmed:?}")))
+}
+
+fn validate_content_length(content_length: Option<u64>, max_bytes: usize) -> Result<(), DownloadError> {
+    if let Some(len) = content_length {
+        if len == 0 {
+            return Err(DownloadError::permanent("Server returned an empty response (Content-Length: 0)"));
+        }
+        if len > max_bytes as u64 {
+            return Err(DownloadError::permanent(format!(
+                "Response exceeded {max_bytes} byte limit (Content-Length: {len})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn verify_transfer_complete(content_length: Option<u64>, bytes_written: u64) -> Result<(), DownloadError> {
+    match content_length {
+        Some(expected) if bytes_written != expected => Err(DownloadError::transient(format!(
+            "Incomplete download: received {bytes_written} of {expected} bytes"
+        ))),
+        None if bytes_written == 0 => Err(DownloadError::transient("Server returned an empty response body")),
+        _ => Ok(()),
+    }
+}
+
+fn query_content_length(request: *mut c_void) -> Result<Option<u64>, DownloadError> {
+    let mut buf = [0u16; 64];
+    let mut byte_len = (buf.len() * size_of::<u16>()) as u32;
+    let res = unsafe {
+        WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_CONTENT_LENGTH,
+            PCWSTR::null(),
+            Some(buf.as_mut_ptr().cast()),
+            &mut byte_len,
+            std::ptr::null_mut(),
+        )
+    };
+    match res {
+        Ok(()) => {
+            let u16_len = (byte_len as usize / size_of::<u16>()).min(buf.len());
+            let raw = String::from_utf16_lossy(&buf[..u16_len]);
+            let raw = raw.trim_end_matches('\0');
+            parse_content_length_header(raw).map(Some)
+        }
+        Err(e) if e.code() == WIN32_ERROR(ERROR_WINHTTP_HEADER_NOT_FOUND).to_hresult() => Ok(None),
+        Err(e) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {
+            Err(DownloadError::permanent("Invalid Content-Length header"))
+        }
+        Err(e) => Err(DownloadError::transient(format!(
+            "Failed to read Content-Length header: {}",
+            e.message()
+        ))),
+    }
+}
+
+/// Enforces TLS 1.2 / 1.3 on the WinHTTP session so SSL 3.0 / TLS 1.0 / TLS 1.1 are never negotiated.
+fn configure_tls_protocols(session: *mut c_void) -> Result<u32, DownloadError> {
+    let preferred: u32 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+    let res = unsafe {
+        WinHttpSetOption(
+            Some(session as *const c_void),
+            WINHTTP_OPTION_SECURE_PROTOCOLS,
+            Some(&preferred.to_ne_bytes()),
+        )
+    };
+    if res.is_ok() {
+        return Ok(preferred);
+    }
+
+    // Older Windows builds may reject WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3; fall back strictly to TLS 1.2.
+    let fallback: u32 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+    unsafe {
+        WinHttpSetOption(
+            Some(session as *const c_void),
+            WINHTTP_OPTION_SECURE_PROTOCOLS,
+            Some(&fallback.to_ne_bytes()),
+        )
+    }
+    .map_err(|e| DownloadError::permanent(format!("Failed to configure TLS 1.2+ protocols: {}", e.message())))?;
+    Ok(fallback)
+}
+
+fn open_configured_session() -> Result<WinHttpHandle, DownloadError> {
     let agent = HSTRING::from(format!("Livepaper/{}", env!("CARGO_PKG_VERSION")));
     let session = WinHttpHandle::new(
         unsafe { WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0) },
@@ -173,7 +369,9 @@ fn open_configured_session() -> Result<WinHttpHandle, String> {
             TIMEOUT_RECEIVE_MS,
         )
     }
-    .map_err(|e| format!("Failed to configure HTTP timeouts: {}", e.message()))?;
+    .map_err(|e| DownloadError::permanent(format!("Failed to configure HTTP timeouts: {}", e.message())))?;
+
+    configure_tls_protocols(session.0)?;
 
     let redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
     unsafe {
@@ -183,7 +381,7 @@ fn open_configured_session() -> Result<WinHttpHandle, String> {
             Some(&redirect_policy.to_ne_bytes()),
         )
     }
-    .map_err(|e| format!("Failed to configure HTTP redirect policy: {}", e.message()))?;
+    .map_err(|e| DownloadError::permanent(format!("Failed to configure HTTP redirect policy: {}", e.message())))?;
 
     Ok(session)
 }
@@ -192,9 +390,9 @@ fn http_get_stream(
     url: &str,
     accept_github_json: bool,
     max_bytes: usize,
-    mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
-) -> Result<(), String> {
-    let (host, port, path) = parse_https_url(url)?;
+    mut on_chunk: impl FnMut(&[u8]) -> Result<(), DownloadError>,
+) -> Result<(), DownloadError> {
+    let (host, port, path) = parse_https_url(url).map_err(DownloadError::permanent)?;
     let session = open_configured_session()?;
 
     let host_w = HSTRING::from(host);
@@ -224,7 +422,7 @@ fn http_get_stream(
             Some(&redirect_policy.to_ne_bytes()),
         )
     }
-    .map_err(|e| format!("Failed to configure request redirect policy: {}", e.message()))?;
+    .map_err(|e| DownloadError::permanent(format!("Failed to configure request redirect policy: {}", e.message())))?;
 
     if accept_github_json {
         let header: Vec<u16> = "Accept: application/vnd.github+json\r\n".encode_utf16().collect();
@@ -235,13 +433,13 @@ fn http_get_stream(
                 WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
             )
         }
-        .map_err(|e| format!("Failed to set Accept header: {}", e.message()))?;
+        .map_err(|e| DownloadError::permanent(format!("Failed to set Accept header: {}", e.message())))?;
     }
 
     unsafe { WinHttpSendRequest(request.0, None, None, 0, 0, 0) }
-        .map_err(|e| format!("Network request failed: {}", e.message()))?;
+        .map_err(|e| DownloadError::transient(format!("Network request failed: {}", e.message())))?;
     unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) }
-        .map_err(|e| format!("Failed to receive HTTP response: {}", e.message()))?;
+        .map_err(|e| DownloadError::transient(format!("Failed to receive HTTP response: {}", e.message())))?;
 
     let mut status: u32 = 0;
     let mut status_len = size_of::<u32>() as u32;
@@ -255,30 +453,34 @@ fn http_get_stream(
             std::ptr::null_mut(),
         )
     }
-    .map_err(|e| format!("Failed to read HTTP status: {}", e.message()))?;
-    check_http_status(status)?;
+    .map_err(|e| DownloadError::transient(format!("Failed to read HTTP status: {}", e.message())))?;
+    classify_http_status(status)?;
+
+    let content_length = query_content_length(request.0)?;
+    validate_content_length(content_length, max_bytes)?;
 
     let mut buf = vec![0u8; READ_CHUNK_BYTES];
     let mut total: usize = 0;
     loop {
         let mut read: u32 = 0;
         unsafe { WinHttpReadData(request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read) }
-            .map_err(|e| format!("Failed reading response body: {}", e.message()))?;
+            .map_err(|e| DownloadError::transient(format!("Failed reading response body: {}", e.message())))?;
         if read == 0 {
             break;
         }
         let n = read as usize;
         total = total.saturating_add(n);
         if total > max_bytes {
-            return Err(format!("Response exceeded {max_bytes} byte limit"));
+            return Err(DownloadError::permanent(format!("Response exceeded {max_bytes} byte limit")));
         }
         on_chunk(&buf[..n])?;
     }
 
+    verify_transfer_complete(content_length, total as u64)?;
     Ok(())
 }
 
-fn http_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+fn http_get_bytes_once(url: &str, max_bytes: usize) -> Result<Vec<u8>, DownloadError> {
     let accept_github = parse_https_url(url)
         .map(|(host, _, _)| host.eq_ignore_ascii_case("api.github.com"))
         .unwrap_or(false);
@@ -290,26 +492,45 @@ fn http_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn http_download_to_file(url: &str, dest: &Path, max_bytes: usize) -> Result<(), String> {
-    let result = (|| -> Result<(), String> {
-        let file = File::create(dest).map_err(|e| format!("Failed to create download file: {e}"))?;
-        let mut writer = BufWriter::new(file);
-        http_get_stream(url, false, max_bytes, |chunk| {
-            writer.write_all(chunk).map_err(|e| format!("Failed writing download file: {e}"))
-        })?;
-        writer.flush().map_err(|e| format!("Failed flushing download file: {e}"))?;
-        writer
-            .into_inner()
-            .map_err(|e| format!("Failed finalizing download file: {}", e.error()))?
-            .sync_all()
-            .map_err(|e| format!("Failed syncing download file: {e}"))?;
-        Ok(())
-    })();
+fn http_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    retry_transient(RETRY_MAX_ATTEMPTS, RETRY_BASE_DELAY, || http_get_bytes_once(url, max_bytes))
+        .map_err(|e| e.message)
+}
 
-    if result.is_err() {
-        let _ = std::fs::remove_file(dest);
-    }
-    result
+fn http_download_to_file_once(url: &str, dest: &Path, max_bytes: usize) -> Result<(), DownloadError> {
+    // Declare guard before writer so Rust drops `writer` (closing the Windows file handle)
+    // before `PartFileGuard::drop` removes `dest` on any error or panic.
+    let mut guard = PartFileGuard::new(dest.to_path_buf());
+    let mut writer: Option<BufWriter<File>> = None;
+
+    http_get_stream(url, false, max_bytes, |chunk| {
+        let w = match writer.as_mut() {
+            Some(w) => w,
+            None => {
+                let file = File::create(dest)
+                    .map_err(|e| DownloadError::permanent(format!("Failed to create download file: {e}")))?;
+                writer.insert(BufWriter::new(file))
+            }
+        };
+        w.write_all(chunk)
+            .map_err(|e| DownloadError::permanent(format!("Failed writing download file: {e}")))
+    })?;
+
+    let mut w = writer.ok_or_else(|| DownloadError::transient("Server returned an empty response body"))?;
+    w.flush()
+        .map_err(|e| DownloadError::permanent(format!("Failed flushing download file: {e}")))?;
+    w.into_inner()
+        .map_err(|e| DownloadError::permanent(format!("Failed finalizing download file: {}", e.error())))?
+        .sync_all()
+        .map_err(|e| DownloadError::permanent(format!("Failed syncing download file: {e}")))?;
+
+    guard.commit();
+    Ok(())
+}
+
+fn http_download_to_file(url: &str, dest: &Path, max_bytes: usize) -> Result<(), String> {
+    retry_transient(RETRY_MAX_ATTEMPTS, RETRY_BASE_DELAY, || http_download_to_file_once(url, dest, max_bytes))
+        .map_err(|e| e.message)
 }
 
 /// Removes any `Livepaper-Setup-*` or `*.part` files in `updates_dir` other than `keep_name`.
@@ -376,6 +597,9 @@ fn check_and_stage_with_transport(
     let Some(expected_sha) = parse_sha256_sums(&sums_text, &asset.installer_name) else {
         return UpdateEvent::Failed("Installer checksum missing from SHA256SUMS.txt".to_owned());
     };
+    if !is_valid_sha256_hex(&expected_sha) {
+        return UpdateEvent::Failed("Invalid SHA-256 checksum format in SHA256SUMS.txt".to_owned());
+    }
 
     let Some(dest) = safe_installer_path(updates_dir, &asset.installer_name) else {
         return UpdateEvent::Failed("Unsafe installer filename".to_owned());
@@ -384,33 +608,37 @@ fn check_and_stage_with_transport(
         return UpdateEvent::Failed(format!("Failed to create updates directory: {e}"));
     }
 
-    let part = updates_dir.join(format!("{}.part", asset.installer_name));
-    let _ = std::fs::remove_file(&part);
+    let part_path = updates_dir.join(format!("{}.part", asset.installer_name));
+    let _ = std::fs::remove_file(&part_path);
+    let mut part_guard = PartFileGuard::new(part_path);
 
-    if let Err(e) = download_file(&asset.installer_url, &part, MAX_INSTALLER_BYTES) {
-        let _ = std::fs::remove_file(&part);
+    if let Err(e) = download_file(&asset.installer_url, part_guard.path(), MAX_INSTALLER_BYTES) {
         return UpdateEvent::Failed(e);
     }
 
-    match sha256_file(&part) {
+    // Ensure the downloaded .part file is flushed to disk before hashing and renaming.
+    let part_file = match OpenOptions::new().write(true).open(part_guard.path()) {
+        Ok(f) => f,
+        Err(e) => return UpdateEvent::Failed(format!("Failed to open downloaded installer: {e}")),
+    };
+    if let Err(e) = part_file.sync_all() {
+        return UpdateEvent::Failed(format!("Failed to sync downloaded installer: {e}"));
+    }
+    drop(part_file);
+
+    match sha256_file(part_guard.path()) {
         Ok(actual) if actual.eq_ignore_ascii_case(&expected_sha) => {}
-        Ok(_) => {
-            let _ = std::fs::remove_file(&part);
-            return UpdateEvent::Failed("Checksum mismatch".to_owned());
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&part);
-            return UpdateEvent::Failed(format!("Failed to verify checksum: {e}"));
-        }
+        Ok(_) => return UpdateEvent::Failed("Checksum mismatch".to_owned()),
+        Err(e) => return UpdateEvent::Failed(format!("Failed to verify checksum: {e}")),
     }
 
     if dest.exists() {
         let _ = std::fs::remove_file(&dest);
     }
-    if let Err(e) = std::fs::rename(&part, &dest) {
-        let _ = std::fs::remove_file(&part);
+    if let Err(e) = std::fs::rename(part_guard.path(), &dest) {
         return UpdateEvent::Failed(format!("Failed to stage installer: {e}"));
     }
+    part_guard.commit();
 
     let staged = StagedUpdate {
         version: asset.version.to_string(),
@@ -507,7 +735,7 @@ pub fn staged_version_fast(updates_dir: &Path) -> Option<String> {
     if ver <= current_version() || staged.attempts >= 1 {
         return None;
     }
-    if staged.sha256.len() != 64 || !staged.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_valid_sha256_hex(&staged.sha256) {
         return None;
     }
     let path = safe_installer_path(updates_dir, &staged.installer_name)?;
@@ -674,9 +902,20 @@ mod tests {
 
     #[test]
     fn winhttp_session_configures_cleanly() {
-        // Verifies WinHttpOpen, WinHttpSetTimeouts, WinHttpSetOption (redirect policy),
+        use windows::Win32::Networking::WinHttp::{
+            WINHTTP_FLAG_SECURE_PROTOCOL_SSL2, WINHTTP_FLAG_SECURE_PROTOCOL_SSL3,
+            WINHTTP_FLAG_SECURE_PROTOCOL_TLS1, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1,
+        };
+        // Verifies WinHttpOpen, WinHttpSetTimeouts, WinHttpSetOption (TLS 1.2/1.3 & redirect policy),
         // and RAII WinHttpCloseHandle succeed at runtime without making any network call.
         let session = open_configured_session().expect("WinHTTP session setup failed");
+        let protocols = configure_tls_protocols(session.0).expect("TLS 1.2+ configuration failed");
+        assert_ne!(protocols & WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, 0, "TLS 1.2 must be enabled");
+        let deprecated = WINHTTP_FLAG_SECURE_PROTOCOL_SSL2
+            | WINHTTP_FLAG_SECURE_PROTOCOL_SSL3
+            | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1
+            | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1;
+        assert_eq!(protocols & deprecated, 0, "deprecated SSL/TLS protocols must never be enabled");
         drop(session);
     }
 
@@ -893,5 +1132,143 @@ mod tests {
             UpdateEvent::Failed(msg) => assert!(msg.contains("thread limit reached"), "{msg}"),
             other => panic!("expected Failed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn retry_transient_retries_up_to_max_and_stops_on_permanent() {
+        // 1. Retries transient errors and succeeds on attempt 3 with exact +1s, +3s backoff.
+        let mut attempts = 0usize;
+        let mut delays = Vec::new();
+        let res = retry_transient_with_sleep(
+            RETRY_MAX_ATTEMPTS,
+            RETRY_BASE_DELAY,
+            |d| delays.push(d),
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(DownloadError::transient(format!("temporary failure #{attempts}")))
+                } else {
+                    Ok("ok-on-3")
+                }
+            },
+        );
+        assert_eq!(res, Ok("ok-on-3"));
+        assert_eq!(attempts, 3);
+        assert_eq!(delays, vec![Duration::from_secs(1), Duration::from_secs(3)]);
+
+        // 2. Exhausts max attempts when every attempt returns a transient error (zero-delay fast path).
+        let mut transient_attempts = 0usize;
+        let err = retry_transient(RETRY_MAX_ATTEMPTS, Duration::ZERO, || -> Result<(), DownloadError> {
+            transient_attempts += 1;
+            Err(DownloadError::transient("timed out"))
+        })
+        .unwrap_err();
+        assert_eq!(transient_attempts, 3);
+        assert_eq!(err.kind, ErrorKind::Transient);
+
+        // 3. Stops immediately on permanent error (attempt count == 1, no sleep).
+        let mut perm_attempts = 0usize;
+        let mut perm_delays = Vec::new();
+        let err = retry_transient_with_sleep(
+            RETRY_MAX_ATTEMPTS,
+            RETRY_BASE_DELAY,
+            |d| perm_delays.push(d),
+            || -> Result<(), DownloadError> {
+                perm_attempts += 1;
+                Err(DownloadError::permanent("HTTP 404"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(perm_attempts, 1);
+        assert!(perm_delays.is_empty());
+        assert_eq!(err.kind, ErrorKind::Permanent);
+    }
+
+    #[test]
+    fn classify_http_status_separates_transient_and_permanent() {
+        assert_eq!(classify_http_status(200), Ok(()));
+        for transient_code in [408, 500, 502, 503, 504] {
+            let err = classify_http_status(transient_code).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Transient, "HTTP {transient_code} must be transient");
+        }
+        for permanent_code in [400, 401, 403, 404, 429] {
+            let err = classify_http_status(permanent_code).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Permanent, "HTTP {permanent_code} must be permanent");
+        }
+    }
+
+    #[test]
+    fn validate_content_length_and_truncation_detection() {
+        // Rejects Content-Length: 0 as Permanent.
+        let err_zero = validate_content_length(Some(0), 1024).unwrap_err();
+        assert_eq!(err_zero.kind, ErrorKind::Permanent);
+
+        // Rejects Content-Length > max_bytes as Permanent.
+        let err_over = validate_content_length(Some(1025), 1024).unwrap_err();
+        assert_eq!(err_over.kind, ErrorKind::Permanent);
+
+        // Accepts valid lengths (including boundary == max_bytes) and omitted header (chunked).
+        assert_eq!(validate_content_length(Some(1), 1024), Ok(()));
+        assert_eq!(validate_content_length(Some(1024), 1024), Ok(()));
+        assert_eq!(validate_content_length(None, 1024), Ok(()));
+
+        // Parses valid decimal header and rejects malformed values.
+        assert_eq!(parse_content_length_header(" 4096 "), Ok(4096));
+        assert_eq!(parse_content_length_header("0"), Ok(0));
+        for bad in ["", "   ", "-1", "+10", "12abc", "999999999999999999999999"] {
+            let err = parse_content_length_header(bad).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Permanent, "must reject {bad:?}");
+        }
+
+        // Detects truncated streams (written < content_length) as Transient.
+        let trunc = verify_transfer_complete(Some(1024), 512).unwrap_err();
+        assert_eq!(trunc.kind, ErrorKind::Transient);
+
+        // Detects over-length mismatch as Transient.
+        let extra = verify_transfer_complete(Some(1024), 2048).unwrap_err();
+        assert_eq!(extra.kind, ErrorKind::Transient);
+
+        // Detects empty chunked response (no Content-Length, 0 bytes written) as Transient.
+        let empty_chunked = verify_transfer_complete(None, 0).unwrap_err();
+        assert_eq!(empty_chunked.kind, ErrorKind::Transient);
+
+        // Accepts exact match and non-empty chunked response.
+        assert_eq!(verify_transfer_complete(Some(1024), 1024), Ok(()));
+        assert_eq!(verify_transfer_complete(None, 1), Ok(()));
+    }
+
+    #[test]
+    fn part_file_guard_cleans_uncommitted_and_preserves_committed() {
+        let dir = tempdir("part-guard");
+
+        // Uncommitted guard deletes .part on drop.
+        let uncommitted = dir.join("Livepaper-Setup-0.3.0.exe.part");
+        std::fs::write(&uncommitted, b"partial-data").unwrap();
+        assert!(uncommitted.exists());
+        {
+            let _guard = PartFileGuard::new(uncommitted.clone());
+        }
+        assert!(!uncommitted.exists(), "uncommitted .part file must be deleted on drop");
+
+        // Uncommitted guard also cleans up during panic unwinding.
+        let panicked = dir.join("Livepaper-Setup-0.3.1.exe.part");
+        std::fs::write(&panicked, b"partial-before-panic").unwrap();
+        let panic_res = std::panic::catch_unwind(|| {
+            let _guard = PartFileGuard::new(panicked.clone());
+            panic!("simulated download panic");
+        });
+        assert!(panic_res.is_err());
+        assert!(!panicked.exists(), "uncommitted .part file must be deleted even on panic");
+
+        // Committed guard preserves the file on drop.
+        let committed = dir.join("Livepaper-Setup-0.3.2.exe.part");
+        std::fs::write(&committed, b"complete-data").unwrap();
+        {
+            let mut guard = PartFileGuard::new(committed.clone());
+            guard.commit();
+        }
+        assert!(committed.exists(), "committed file must be preserved on drop");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

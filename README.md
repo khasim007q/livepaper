@@ -8,19 +8,21 @@ Most live wallpaper apps are a browser engine or a media player library running 
 
 - **Near-zero CPU, minimal GPU, small memory** while playing.
 - **No work at all when you can't see it.** When a window covers the wallpaper, a game is fullscreen, the screen is locked or the display is off, decoding and drawing stop completely. There are no timers and no polling; the playback thread sleeps until something changes.
-- **Native Windows only.** Media Foundation decodes the video, Direct3D 11 and DXGI draw it, and WIC reads GIFs. There is no FFmpeg, mpv, WebView, .NET or other bundled runtime. The app is a single 1.2 MB exe.
+- **Native Windows only.** Media Foundation decodes the video, Direct3D 11 and DXGI draw it, WIC reads GIFs, and WinHTTP handles update checks. There is no FFmpeg, mpv, WebView, .NET, or Visual C++ Redistributable required—the app is a single ~1.5 MB static-CRT exe.
 - **Frames at the video's rate, not the monitor's.** A 30 fps video on a 200 Hz monitor is drawn 30 times a second, not 200.
 - **Leave the desktop normal.** Quitting, signing out or even a crash leaves your usual wallpaper, never a black or frozen desktop.
 
-The tray icon is the whole interface. A separate analyzer tool shows which moments of a video make the GPU work hardest, so you can tell how to re-encode it to cost less.
+Launching Livepaper opens a clean native Manager Window (and closing it keeps your wallpaper running quietly in the system tray). A separate analyzer tool shows which moments of a video make the GPU work hardest, so you can tell how to re-encode it to cost less.
 
 ## What it does
 
-- Plays a video (MP4, MOV, MKV, WebM, WMV, AVI, M4V) or GIF as your wallpaper, behind the desktop icons, looping without a visible seam.
-- Gives each monitor its own wallpaper, or one wallpaper on all of them.
-- Follows your monitors as they change (Win+P, a monitor switched off or on, a cable moved) without a restart.
+- Plays a video (MP4, MOV, MKV, WebM, WMV, AVI, M4V) or GIF as your wallpaper, behind the desktop icons, looping seamlessly without end-of-clip pauses.
+- Works across any Intel, AMD, or NVIDIA hardware combination with automatic GPU → CPU → WARP fallback.
+- Opens directly into the **Livepaper Manager** window on launch so picking wallpapers and changing settings takes one click (while **Start with Windows** boots quietly in the tray).
+- Gives each monitor its own wallpaper, or one wallpaper on all of them, and follows monitor changes (Win+P, display off/on, cable moves) without a restart.
 - Pauses each monitor on its own whenever its wallpaper can't be seen, and resumes at once.
-- Keeps a list of your previous wallpapers so you can switch back with one click.
+- Keeps a list of your previous wallpapers with looping preview tiles so you can switch back with one click.
+- Downloads verified updates silently in the background from GitHub Releases and applies them cleanly on restart.
 - Records telemetry on request and turns it into an HTML report of where the GPU cost comes from.
 
 ## Measured cost
@@ -71,35 +73,53 @@ Windows 11 puts new tray icons in the overflow area (˄). Drag the icon onto the
 
 ## Using it
 
-Right-click the tray icon for the menu. Left-click it to pause or resume.
+### Manager window
+
+Click the **Livepaper** desktop or Start Menu shortcut (or left-click the tray icon) to open the **Livepaper Manager** window. Launching Livepaper while it is already running brings the window straight to the front instead of starting a second copy.
+
+- **Wallpapers tab:**
+  - Pick which monitor to configure from the dropdown (or **All monitors** when two or more displays are connected).
+  - Switch between **Fill** (crops to cover the screen), **Fit** (shows the entire video with letterboxing), or **Clear** (restores Windows' normal wallpaper).
+  - Click **Choose another file…** to pick any video or GIF, or click any of your last 12 wallpapers in **Previews** (looping tiles with `▶ Playing` and `GIF` badges) or **List** view (Name, Type, Size, Last used).
+  - Right-click any history item for **Remove from this list** or **Show in folder** (`Delete` removes, `Enter` plays, `Esc` closes the window).
+- **Pause / Resume:** Always one click away in the top-right header.
+- **Closing vs. Quitting:** Closing the window (`×` or `Esc`) frees preview memory and keeps your wallpaper playing quietly in the system tray. Use **Quit Livepaper** (in Settings or the tray menu) to exit completely and restore your normal wallpaper.
+
+Preview clips are small (256×144, 15 fps, 4 s) and made once in the background. Only tiles on screen move, and animation stops immediately when minimized or switched to Settings. After you close the window, memory and CPU return to playback baseline (~15 MB).
+
+### Settings
+
+Open the **Settings** tab inside the Manager window to control everything in one place:
+
+| Setting | What it does |
+|---|---|
+| **Start with Windows (minimized to tray)** | Launches `livepaper.exe --background` at sign-in so your wallpaper starts silently without popping up a window. |
+| **Automatically download updates in the background** | Checks GitHub Releases once a day over TLS 1.2/1.3 (skipped on Battery Saver), verifies the SHA-256 checksum, and stages the update silently. Apply anytime via **Restart to update**, or let it apply automatically on next startup. |
+| **Check for updates** | Runs an immediate update check and shows version/update status (`Up to date` or `Update ready`). |
+| **Telemetry & Hardware** | Choose a monitor scope (`All monitors` or `Monitor N only`), start/stop a `.lptl` telemetry recording, open the telemetry folder, and inspect active monitors, refresh rates, GPU adapters, and live decode paths (`Hardware`, `CPU`, or `WARP`). |
+| **Quit Livepaper** | Stops playback cleanly, removes the tray icon, and restores Windows' desktop wallpaper. |
+
+### System tray menu
+
+Right-click the tray icon at any time for quick access to the same controls:
 
 ```
+Open Livepaper
+─────────────────────────────────
 Monitor 1 — 2560×1440 (primary)  ▸  Choose wallpaper…  |  Fill / Fit  |  Clear
 Monitor 2 — 1920×1080            ▸  Choose wallpaper…  |  Fill / Fit  |  Clear
 Same file on all monitors…
+─────────────────────────────────
 Pause / Resume
 Record telemetry                 ▸  All monitors  |  Monitor 1 only  |  Monitor 2 only  |  Stop
 Open telemetry folder
 Start with Windows
+Check for updates / Restart to update
+─────────────────────────────────
 Quit
 ```
 
-- The menu lists only the monitors that are on right now. "Same file on all monitors…" appears only with two or more.
-- **Fill** crops the video to cover the screen. **Fit** shows all of it, with black bars.
-- **Clear** brings back Explorer's normal wallpaper on that monitor.
-- The tooltip says what's happening in words, for example "Livepaper — playing on 2 monitors" or "Livepaper — paused (fullscreen app)".
-- Starting `livepaper.exe` again while it runs opens the tray menu at the cursor instead of a second copy.
-
-### Previous wallpapers
-
-**Choose wallpaper…** opens a window with your last 12 wallpapers, newest first, on the monitor you picked. A **Previews | List** switch at the top changes how they're shown, and the window remembers your choice:
-
-- **Previews:** tiles that loop a short clip of each wallpaper. The current one says "▶ Playing", and GIFs say "GIF".
-- **List:** a table with a small still picture, Name, Type, Size and Last used.
-
-Click a wallpaper (or select it and press Enter) to play it; the window stays open. Right-click for **Remove from this list** and **Show in folder**. Delete removes the selected entry, and Esc closes the window. **Choose another file…** opens the file picker. The window follows Windows' dark or light theme.
-
-Preview clips are small (256×144, 15 fps, 4 s) and made once in the background. Only tiles on screen move, and nothing moves while the window is minimized. With 12 previews the window uses about 45 MB and 3 % of one core while open. After you close it, memory and CPU go back to where they were.
+- The tooltip reports live state in plain words, such as `"Livepaper — playing on 2 monitors"` or `"Livepaper — paused (fullscreen app)"`.
 
 ### GIFs
 
@@ -182,6 +202,10 @@ livepaper-analyze compare <before.lptl> <after.lptl> [--out compare.html] [--pai
 ## Fixes along the way
 
 **Playback**
+- **End-of-loop stalls on MP4s with audio/edit-list padding:**
+  - final-frame tail durations are clamped against observed frame spacing so long audio tails never freeze the last frame
+  - loop wraps re-anchor cleanly even when rewinding returns a shifted first timestamp
+  - resuming from pause re-anchors stale holds (> 250 ms) so playback resumes immediately
 - **Frozen pictures after a few loops:**
   - the frame clock re-anchors on timestamp jumps
   - a rewind that yields no frame reopens the file
@@ -203,7 +227,12 @@ livepaper-analyze compare <before.lptl> <after.lptl> [--out compare.html] [--pai
 **Analyzer**
 - Spikes in clips shorter than 2.5 s are now found.
 
-**Previous wallpapers window**
+- **Universal PC distribution & updates:**
+  - statically linked MSVC CRT (`+crt-static`) with automated PE import checks so no VC++ Redistributable is required
+  - WinHTTP TLS 1.2/1.3 stage-and-apply updater with transient retries, Content-Length truncation verification, BCrypt SHA-256 verification, and 1-attempt loop-breaker protection
+  - independent Energy Saver (Windows 11 24H2+) and legacy Battery Saver tracking, plus 2 px auto-hide taskbar covering tolerance
+
+**Manager window**
 - Windows' modern list control is now embedded, which view switching and the current look need.
 - List columns had no proper widths, and dark-mode column headings were dark on dark.
 - The selection jumped to the wrong item after a refresh.
@@ -222,16 +251,17 @@ crates/
       monitors.rs         monitor and GPU discovery
       gpu.rs, decoder.rs, presenter.rs, playback.rs   the video pipeline
       visibility.rs, events.rs                         pausing and OS events
-      tray.rs, history_window.rs, preview.rs           the UI
+      tray.rs, history_window.rs, preview.rs           the Manager UI & tray
+      updater.rs          native WinHTTP stage-and-apply auto-updater
       telemetry.rs        the recorder
     examples/           record_sample, attach_color, list_monitors, visibility_probe
   livepaper-core/     shared code: config, history, paths, frame clock, fit maths,
-                      the telemetry format, Media Foundation helpers, the icon
+                      the telemetry format, update verification, Media Foundation helpers, the icon
   livepaper-analyze/  the analyzer (livepaper-analyze.exe)
 docs/                 design, plans, build decisions, verification, optimization report
 installer/            Inno Setup per-user Windows installer (livepaper.iss)
-scripts/              PE import portability checker (check-pe-imports.ps1)
-.github/workflows/    automated Windows release pipeline (release.yml)
+scripts/              PE import checker (check-pe-imports.ps1) & Windows E2E suite (e2e-windows.ps1)
+.github/workflows/    CI pipeline (ci.yml) & automated Windows release pipeline (release.yml)
 install.ps1           build and install for the current user
 ```
 
@@ -256,9 +286,9 @@ cargo test --workspace
 cargo build --workspace --release
 ```
 
-There are 185 tests:
-- pure logic: timing, fit maths, config, history, menu text, the telemetry format, and the analyzer's folding and spike detection
-- real Windows APIs: decoding, presenting, the history window, and freeing threads and memory on close
+There are 248 unit & integration tests plus an 8-scenario sandboxed Windows E2E suite (`scripts\e2e-windows.ps1`):
+- pure logic: timing, loop-seam clamping, fit maths, config lock protection, history, menu text, update parsing/checksum/loop-breaker safety, pixel-art icon rendering, the telemetry format, and the analyzer's folding and spike detection
+- real Windows APIs: hardware/software/WARP decoding, presenting, WinHTTP TLS configuration, the Manager window, and freeing threads and memory on close
 
 Test videos are generated by the tests themselves, so the repo has no binary test files.
 

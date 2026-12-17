@@ -36,8 +36,7 @@ fn res_entry(out: &mut Vec<u8>, kind: u16, id: u16, flags: u16, data: &[u8]) {
 /// An icon image as Windows stores it: a 32-bit DIB (bottom-up, doubled height)
 /// followed by an all-clear AND mask.
 fn icon_image(size: u32) -> Vec<u8> {
-    let style = icon::Style { ink: [32, 32, 32], paper: Some([255, 255, 255]) };
-    let px = icon::render(size, 0.0, &style);
+    let px = icon::render_app_icon(size);
     let mask_row = size.div_ceil(32) * 4;
     let mut d = Vec::new();
     d.extend(40u32.to_le_bytes());

@@ -569,7 +569,8 @@ pub(crate) mod tests {
         let file = fixture(60);
         let gpu = primary_gpu();
         let mut d = Decoder::open(&file, &gpu, (1920, 1080), true).unwrap();
-        assert_eq!(d.path(), DecodePath::Software);
+        let expected = if gpu.kind == GpuKind::Warp { DecodePath::Warp } else { DecodePath::Software };
+        assert_eq!(d.path(), expected);
         assert_eq!(read_all(&mut d).len(), 60);
     }
 

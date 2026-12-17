@@ -468,6 +468,7 @@ mod tests {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let rig = Rig::new(1, &clip(90));
         let mut m = crate::platform::windows::monitors::enumerate().unwrap().into_iter().find(|m| m.primary).unwrap();
+        let has_hw_gpu = crate::platform::windows::gpu::create_gpu(m.adapter).is_ok_and(|g| g.kind == crate::platform::windows::gpu::GpuKind::Hardware);
         m.id = "m0".into();
         let dir = crate::platform::windows::gif::tests::test_dir();
         let rec = Recorder::start(RecordMode::All, &[m], rig.stats.clone(), &dir).unwrap();
@@ -481,7 +482,9 @@ mod tests {
         assert!(r.samples.len() >= 15, "{} samples", r.samples.len());
         let presented: u32 = r.samples.iter().map(|s| s.presented as u32).sum();
         assert!(presented > 0);
-        assert!(r.samples.iter().any(|s| s.system_total > 0.0), "PDH returned no GPU engine data");
+        if has_hw_gpu {
+            assert!(r.samples.iter().any(|s| s.system_total > 0.0), "PDH returned no GPU engine data");
+        }
         assert!(r.samples.iter().all(|s| s.working_set_mb > 1.0));
         assert_eq!(r.files.len(), 1);
         assert_eq!(r.files[0].sha256_hex.len(), 64);

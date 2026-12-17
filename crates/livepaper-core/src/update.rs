@@ -176,7 +176,8 @@ pub fn parse_github_release(json: &str) -> Result<ReleaseAsset, String> {
     })
 }
 
-fn is_valid_sha256_hex(s: &str) -> bool {
+/// Returns true iff `s` is a 64-character ASCII hexadecimal SHA-256 digest.
+pub fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -234,14 +235,27 @@ impl StagedUpdate {
         serde_json::from_str(&text).ok()
     }
 
-    /// Writes `staged.json` atomically via `staged.json.tmp`.
+    /// Writes `staged.json` atomically via `staged.json.tmp` with `sync_all` durability.
     pub fn save(&self, updates_dir: &Path) -> io::Result<()> {
         std::fs::create_dir_all(updates_dir)?;
         let path = staged_manifest_path(updates_dir);
         let tmp = updates_dir.join("staged.json.tmp");
         let text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &path)
+        let write_res = (|| -> io::Result<()> {
+            let mut file = std::fs::File::create(&tmp)?;
+            io::Write::write_all(&mut file, text.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Removes `staged.json`, temp files, and staged installer binaries inside `updates_dir`.
@@ -665,6 +679,57 @@ mod tests {
         assert_eq!(
             fg,
             vec!["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/SP-", "/LAUNCH"]
+        );
+    }
+
+    #[test]
+    fn is_valid_sha256_hex_enforces_64_ascii_hex_chars() {
+        assert!(is_valid_sha256_hex(VALID_HASH));
+        assert!(is_valid_sha256_hex(&VALID_HASH.to_ascii_uppercase()));
+        assert!(!is_valid_sha256_hex(""));
+        assert!(!is_valid_sha256_hex(&VALID_HASH[..63]));
+        assert!(!is_valid_sha256_hex(&format!("{VALID_HASH}0")));
+        assert!(!is_valid_sha256_hex(&format!("{}g", &VALID_HASH[..63])));
+        assert!(!is_valid_sha256_hex(&format!("{} ", &VALID_HASH[..63])));
+        assert!(!is_valid_sha256_hex(&format!("{}é", &VALID_HASH[..62])));
+    }
+
+    #[test]
+    fn staged_update_save_atomic_overwrite_leaves_no_tmp() {
+        let dir = tempdir_in_target();
+        let first = StagedUpdate {
+            version: "0.3.0".into(),
+            installer_name: "Livepaper-Setup-0.3.0.exe".into(),
+            sha256: VALID_HASH.into(),
+            attempts: 0,
+        };
+        first.save(&dir).unwrap();
+        assert!(!dir.join("staged.json.tmp").exists());
+
+        let mut second = first.clone();
+        second.attempts = 1;
+        second.save(&dir).unwrap();
+        assert!(!dir.join("staged.json.tmp").exists());
+        assert_eq!(StagedUpdate::load(&dir), Some(second));
+    }
+
+    #[test]
+    fn validate_staged_rejects_malformed_sha256() {
+        let current = Version { major: 0, minor: 2, patch: 0 };
+        let dir = tempdir_in_target();
+        let installer = dir.join("Livepaper-Setup-0.3.0.exe");
+        std::fs::write(&installer, b"fake-setup").unwrap();
+
+        let bad_sha = StagedUpdate {
+            version: "0.3.0".into(),
+            installer_name: "Livepaper-Setup-0.3.0.exe".into(),
+            sha256: "not-a-valid-sha256".into(),
+            attempts: 0,
+        };
+        bad_sha.save(&dir).unwrap();
+        assert_eq!(
+            validate_staged_for_apply(&dir, &current, |_| Ok("not-a-valid-sha256".into())),
+            StagedDecision::CleanupStale
         );
     }
 }
