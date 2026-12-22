@@ -11,6 +11,7 @@ pub struct Mp4Writer {
     stream: u32,
     width: u32,
     height: u32,
+    frames: u64,
 }
 
 fn pack(hi: u32, lo: u32) -> u64 {
@@ -76,7 +77,7 @@ impl Mp4Writer {
                 open(path, w, h, bitrate, false)?
             }
         };
-        Ok(Mp4Writer { writer, stream, width: w, height: h })
+        Ok(Mp4Writer { writer, stream, width: w, height: h, frames: 0 })
     }
 
     /// Writes one top-down BGRA frame of the size given to `create` (before padding).
@@ -103,12 +104,19 @@ impl Mp4Writer {
             sample.AddBuffer(&buf)?;
             sample.SetSampleTime(pts_us * 10)?;
             sample.SetSampleDuration(duration_us * 10)?;
-            self.writer.WriteSample(self.stream, &sample)
+            self.writer.WriteSample(self.stream, &sample)?;
+            self.frames += 1;
+            Ok(())
         }
     }
 
     pub fn finish(self) -> windows::core::Result<()> {
-        unsafe { self.writer.Finalize() }
+        unsafe {
+            if self.frames > 0 {
+                let _ = self.writer.NotifyEndOfSegment(self.stream);
+            }
+            self.writer.Finalize()
+        }
     }
 }
 
