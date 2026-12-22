@@ -47,6 +47,25 @@ fn not_found() -> windows::core::Error {
     windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)
 }
 
+/// Finds the legacy top-level `WorkerW` that sits immediately behind the top-level
+/// window hosting `SHELLDLL_DefView`.
+unsafe fn find_legacy_worker() -> Option<HWND> {
+    unsafe extern "system" fn find(top: HWND, out: LPARAM) -> BOOL {
+        unsafe {
+            if FindWindowExW(Some(top), None, w!("SHELLDLL_DefView"), None).is_ok()
+                && let Ok(ww) = FindWindowExW(None, Some(top), w!("WorkerW"), None)
+            {
+                *(out.0 as *mut HWND) = ww;
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+    let mut ww = HWND::default();
+    let _ = unsafe { EnumWindows(Some(find), LPARAM(&mut ww as *mut HWND as isize)) };
+    (!ww.is_invalid()).then_some(ww)
+}
+
 /// Finds (creating if needed) the window that sits behind the desktop icons.
 pub fn attach() -> windows::core::Result<DesktopHost> {
     unsafe {
@@ -54,27 +73,14 @@ pub fn attach() -> windows::core::Result<DesktopHost> {
         let mut result = 0usize;
         SendMessageTimeoutW(progman, 0x052C, WPARAM(0xD), LPARAM(0x1), SMTO_NORMAL, 1000, Some(&mut result));
 
-        let (worker, layout) = if let Ok(child) = FindWindowExW(Some(progman), None, w!("WorkerW"), None) {
+        let (worker, layout) = if let Ok(defview) = FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), None)
+            && let Ok(child) = FindWindowExW(Some(progman), Some(defview), w!("WorkerW"), None)
+        {
             (child, DesktopLayout::Modern)
-        } else {
-            // Legacy: the WorkerW right after the top-level window that hosts SHELLDLL_DefView.
-            unsafe extern "system" fn find(top: HWND, out: LPARAM) -> BOOL {
-                unsafe {
-                    if FindWindowExW(Some(top), None, w!("SHELLDLL_DefView"), None).is_ok() {
-                        if let Ok(ww) = FindWindowExW(None, Some(top), w!("WorkerW"), None) {
-                            *(out.0 as *mut HWND) = ww;
-                            return BOOL(0);
-                        }
-                    }
-                }
-                BOOL(1)
-            }
-            let mut ww = HWND::default();
-            let _ = EnumWindows(Some(find), LPARAM(&mut ww as *mut HWND as isize));
-            if ww.is_invalid() {
-                return Err(not_found());
-            }
+        } else if let Some(ww) = find_legacy_worker() {
             (ww, DesktopLayout::Legacy)
+        } else {
+            return Err(not_found());
         };
         let mut p = POINT::default();
         let _ = ClientToScreen(worker, &mut p);
@@ -174,6 +180,9 @@ pub fn repaint_wallpaper() {
         }
         if let Ok(progman) = FindWindowW(w!("Progman"), None) {
             let _ = RedrawWindow(Some(progman), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        }
+        if let Some(worker) = find_legacy_worker() {
+            let _ = RedrawWindow(Some(worker), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
         }
     }
 }

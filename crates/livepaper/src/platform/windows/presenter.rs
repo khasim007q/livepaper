@@ -108,7 +108,7 @@ impl ShaderPath {
             let mut sampler = None;
             device.CreateSamplerState(&sd, Some(&mut sampler))?;
             let bd = D3D11_BUFFER_DESC {
-                ByteWidth: 16,
+                ByteWidth: 32,
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                 ..Default::default()
@@ -195,6 +195,13 @@ impl Presenter {
 
     pub fn uses_shader(&self) -> bool {
         self.use_shader
+    }
+
+    /// Drops cached video-processor input views so old decoder surfaces aren't retained.
+    pub fn clear_input_cache(&mut self) {
+        if let Some(v) = &mut self.video {
+            v.inputs.clear();
+        }
     }
 
     fn back_buffer(&self) -> windows::core::Result<ID3D11Texture2D> {
@@ -369,12 +376,21 @@ impl Presenter {
             (copy, 0)
         };
         let views = vec![Some(srv(&src_tex, DXGI_FORMAT_R8_UNORM, slice)?), Some(srv(&src_tex, DXGI_FORMAT_R8G8_UNORM, slice)?)];
-        let tex_size = (td.Width, td.Height);
-        let crop: [f32; 4] = [
-            src.left as f32 / tex_size.0 as f32,
-            src.top as f32 / tex_size.1 as f32,
-            src.width() as f32 / tex_size.0 as f32,
-            src.height() as f32 / tex_size.1 as f32,
+        let tw = td.Width.max(1) as f32;
+        let th = td.Height.max(1) as f32;
+        // Inset UV clamp by 1 luma texel (= 0.5 chroma texel) inside `src` so linear
+        // filtering at the right/bottom edge of padded NV12 surfaces never samples padding.
+        let inset_u = 1.0f32.min(src.width() as f32 * 0.5);
+        let inset_v = 1.0f32.min(src.height() as f32 * 0.5);
+        let crop: [f32; 8] = [
+            src.left as f32 / tw,
+            src.top as f32 / th,
+            src.width() as f32 / tw,
+            src.height() as f32 / th,
+            (src.left as f32 + inset_u) / tw,
+            (src.top as f32 + inset_v) / th,
+            (src.right as f32 - inset_u) / tw,
+            (src.bottom as f32 - inset_v) / th,
         ];
         unsafe {
             ctx.UpdateSubresource(&sp.crop, 0, None, crop.as_ptr() as _, 0, 0);
@@ -383,6 +399,7 @@ impl Presenter {
             ctx.VSSetShader(&sp.vs, None);
             ctx.VSSetConstantBuffers(0, Some(&[Some(sp.crop.clone())]));
             ctx.PSSetShader(&sp.ps_nv12, None);
+            ctx.PSSetConstantBuffers(0, Some(&[Some(sp.crop.clone())]));
             ctx.PSSetShaderResources(0, Some(&views));
             ctx.PSSetSamplers(0, Some(&[Some(sp.sampler.clone())]));
             ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
@@ -405,7 +422,7 @@ impl Presenter {
     pub fn present(&mut self) -> windows::core::Result<PresentResult> {
         match &self.target {
             Target::Swap(s) => {
-                let hr = unsafe { s.Present(1, DXGI_PRESENT(0)) };
+                let hr = unsafe { s.Present(0, DXGI_PRESENT(0)) };
                 if hr == DXGI_STATUS_OCCLUDED {
                     Ok(PresentResult::Occluded)
                 } else {
@@ -413,6 +430,17 @@ impl Presenter {
                 }
             }
             Target::Offscreen(_) => Ok(PresentResult::Shown),
+        }
+    }
+
+    /// Probes whether the swap chain is currently occluded without presenting a frame.
+    pub fn test_present(&self) -> PresentResult {
+        match &self.target {
+            Target::Swap(s) => {
+                let hr = unsafe { s.Present(0, DXGI_PRESENT_TEST) };
+                if hr == DXGI_STATUS_OCCLUDED { PresentResult::Occluded } else { PresentResult::Shown }
+            }
+            Target::Offscreen(_) => PresentResult::Shown,
         }
     }
 
@@ -563,5 +591,19 @@ mod tests {
         assert!(p.uses_shader());
         assert!(p.video.is_none());
         assert!(p.shader.is_some());
+    }
+
+    #[test]
+    fn shader_path_clamps_bottom_edge_of_padded_nv12() {
+        let _mf = MfRuntime::start().unwrap();
+        let gpu = primary_gpu();
+        let file = fixture(5); // 320x180 visible inside a 320x192 padded NV12 surface
+        let mut d = Decoder::open(&file, &gpu, (1920, 1080), true).unwrap();
+        let f = d.next().unwrap().unwrap();
+        let mut p = Presenter::offscreen(&gpu, (320, 180), true).unwrap();
+        p.draw(&f, f.size, FitMode::Fill).unwrap();
+        assert!(is_red(p.read_pixel(160, 179).unwrap()), "bottom edge bled padding: {:?}", p.read_pixel(160, 179));
+        assert!(is_red(p.read_pixel(319, 90).unwrap()), "right edge bled padding: {:?}", p.read_pixel(319, 90));
+        assert_eq!(p.test_present(), PresentResult::Shown);
     }
 }

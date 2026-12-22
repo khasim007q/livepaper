@@ -96,13 +96,40 @@ fn make_icon(size: u32, ink: [u8; 3], paused: f32) -> windows::core::Result<HICO
 }
 
 fn copy_into(dst: &mut [u16], s: &str) {
-    let n = dst.len() - 1;
+    if dst.is_empty() {
+        return;
+    }
+    let limit = dst.len() - 1;
     let mut i = 0;
-    for u in s.encode_utf16().take(n) {
-        dst[i] = u;
-        i += 1;
+    let mut buf = [0u16; 2];
+    for ch in s.chars() {
+        let encoded = ch.encode_utf16(&mut buf);
+        if i + encoded.len() > limit {
+            break;
+        }
+        dst[i..i + encoded.len()].copy_from_slice(encoded);
+        i += encoded.len();
     }
     dst[i] = 0;
+}
+
+fn begin_morph(morph: &mut Morph, animating: &mut bool, last_frame: &mut Instant, paused: bool) -> bool {
+    let needs = morph.set_paused(paused);
+    if needs && !*animating {
+        *animating = true;
+        *last_frame = Instant::now();
+        true
+    } else {
+        false
+    }
+}
+
+fn step_morph(morph: &mut Morph, animating: &mut bool, last_frame: &mut Instant) -> bool {
+    let ms = last_frame.elapsed().as_millis().min(u32::MAX as u128) as u32;
+    *last_frame = Instant::now();
+    let more = morph.step(ms.max(1));
+    *animating = more;
+    more
 }
 
 /// Time between frames of the play ↔ pause morph (about 8 frames).
@@ -116,6 +143,8 @@ pub struct Tray {
     size: u32,
     morph: Morph,
     last_frame: Instant,
+    animating: bool,
+    added: bool,
 }
 
 impl Tray {
@@ -124,7 +153,17 @@ impl Tray {
         let size = tray_icon_size();
         let morph = Morph::new(false);
         let icon = make_icon(size, ink(dark_icon), morph.pos())?;
-        let mut t = Tray { hwnd, icon, tooltip: "Livepaper".into(), dark_icon, size, morph, last_frame: Instant::now() };
+        let mut t = Tray {
+            hwnd,
+            icon,
+            tooltip: "Livepaper".into(),
+            dark_icon,
+            size,
+            morph,
+            last_frame: Instant::now(),
+            animating: false,
+            added: false,
+        };
         t.add();
         TRAY_OWNER.store(hwnd.0 as isize, Ordering::SeqCst);
         Ok(t)
@@ -138,56 +177,74 @@ impl Tray {
         self.icon
     }
 
+    pub fn is_added(&self) -> bool {
+        self.added
+    }
+
+    pub fn ensure_added(&mut self) -> bool {
+        if self.added { true } else { self.add() }
+    }
+
     /// Draws the current frame and shows it.
     fn redraw(&mut self) {
         let Ok(new) = make_icon(self.size, ink(self.dark_icon), self.morph.pos()) else { return };
-        let mut nid = self.base();
-        nid.uFlags = NIF_ICON;
-        nid.hIcon = new;
+        let old = std::mem::replace(&mut self.icon, new);
+        if !self.added {
+            self.add();
+        } else {
+            let mut nid = self.base();
+            nid.uFlags = NIF_ICON;
+            nid.hIcon = self.icon;
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+            }
+        }
         unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
-            let _ = DestroyIcon(std::mem::replace(&mut self.icon, new));
+            let _ = DestroyIcon(old);
         }
     }
 
     /// Switches the icon between the play and pause marks. Returns true if a morph
     /// started: call [`Tray::anim_step`] every [`ANIM_FRAME_MS`] until it returns false.
     pub fn set_paused(&mut self, paused: bool) -> bool {
-        let start = self.morph.set_paused(paused);
-        if start {
-            self.last_frame = Instant::now();
-        }
-        start
+        begin_morph(&mut self.morph, &mut self.animating, &mut self.last_frame, paused)
     }
 
     /// Shows the next frame of the morph. Returns false once it has finished.
     pub fn anim_step(&mut self) -> bool {
-        let ms = self.last_frame.elapsed().as_millis().min(u32::MAX as u128) as u32;
-        self.last_frame = Instant::now();
-        let more = self.morph.step(ms.max(1));
+        let more = step_morph(&mut self.morph, &mut self.animating, &mut self.last_frame);
         self.redraw();
         more
     }
 
-    /// Adds the icon (again, after Explorer restarts).
-    pub fn add(&mut self) {
+    /// Adds the icon (again, after Explorer restarts). Returns true if registration succeeded.
+    pub fn add(&mut self) -> bool {
         let mut nid = self.base();
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         nid.uCallbackMessage = WM_TRAY;
         nid.hIcon = self.icon();
         copy_into(&mut nid.szTip, &self.tooltip);
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-            nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
-        }
+        let ok = unsafe {
+            let ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+            if ok {
+                nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+                let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
+            }
+            ok
+        };
+        self.added = ok;
+        ok
     }
 
     pub fn set_tooltip(&mut self, text: &str) {
-        if self.tooltip == text {
+        if self.tooltip == text && self.added {
             return;
         }
         self.tooltip = text.to_string();
+        if !self.added {
+            self.add();
+            return;
+        }
         let mut nid = self.base();
         nid.uFlags = NIF_TIP | NIF_SHOWTIP;
         copy_into(&mut nid.szTip, text);
@@ -217,6 +274,7 @@ impl Tray {
     }
 
     pub fn remove(&mut self) {
+        self.added = false;
         TRAY_OWNER.store(0, Ordering::SeqCst);
         unsafe {
             let _ = Shell_NotifyIconW(NIM_DELETE, &self.base());
@@ -314,5 +372,54 @@ mod tests {
             }
         }
         assert!((16..=64).contains(&tray_icon_size()));
+    }
+
+    #[test]
+    fn copy_into_truncates_astral_chars_without_unpaired_surrogates() {
+        // Buffer of 5 u16s -> 4 payload slots + NUL terminator.
+        // "abc🔥": 'a','b','c' take 3 units, '🔥' needs 2 units (surrogate pair) -> must stop before '🔥'.
+        let mut buf = [0xFFFFu16; 5];
+        copy_into(&mut buf, "abc🔥def");
+        let nul = buf.iter().position(|&u| u == 0).expect("NUL terminator missing");
+        let decoded = String::from_utf16(&buf[..nul]).expect("must not contain unpaired surrogate");
+        assert_eq!(decoded, "abc");
+
+        // Buffer of 6 u16s -> 5 payload slots -> "abc🔥" fits cleanly.
+        let mut buf2 = [0xFFFFu16; 6];
+        copy_into(&mut buf2, "abc🔥def");
+        let nul2 = buf2.iter().position(|&u| u == 0).expect("NUL terminator missing");
+        let decoded2 = String::from_utf16(&buf2[..nul2]).expect("must be valid UTF-16");
+        assert_eq!(decoded2, "abc🔥");
+    }
+
+    #[test]
+    fn repeated_set_paused_while_animating_does_not_stall_morph() {
+        let mut morph = Morph::new(false);
+        let mut animating = false;
+        let mut last_frame = Instant::now();
+
+        // Transitioning from !animating -> animating starts the morph and returns true.
+        assert!(begin_morph(&mut morph, &mut animating, &mut last_frame, true));
+        assert!(animating);
+
+        // Simulate 40 ms elapsed and repeated WM_MOUSEMOVE hover calls to set_paused(true).
+        let earlier = Instant::now() - std::time::Duration::from_millis(40);
+        last_frame = earlier;
+        assert!(!begin_morph(&mut morph, &mut animating, &mut last_frame, true));
+        assert!(animating);
+        assert_eq!(last_frame, earlier, "hover must not reset last_frame while morphing");
+
+        // Advancing morph eventually completes and clears animating.
+        for _ in 0..300 {
+            if !step_morph(&mut morph, &mut animating, &mut last_frame) {
+                break;
+            }
+        }
+        assert!(!animating);
+        assert_eq!(morph.pos(), 1.0);
+
+        // Once finished, reversing starts a new morph cleanly.
+        assert!(begin_morph(&mut morph, &mut animating, &mut last_frame, false));
+        assert!(animating);
     }
 }

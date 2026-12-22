@@ -116,17 +116,34 @@ impl Config {
         Self::load_checked(path).0
     }
 
-    /// Writes atomically: a temp file is written, then renamed over the target.
+    /// Writes atomically: a PID-unique temp file is written and flushed to disk,
+    /// then renamed over the target.
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(dir) = path.parent() {
+        use std::io::Write;
+        if let Some(dir) = path.parent()
+            && !dir.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(dir)?;
         }
         let text = toml::to_string_pretty(self).map_err(io::Error::other)?;
         let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
+        tmp.push(format!(".{}.tmp", std::process::id()));
         let tmp = PathBuf::from(tmp);
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, path)
+        let write_res = (|| -> io::Result<()> {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Once: starts the history with each monitor's current file. Files in Livepaper's
@@ -351,5 +368,31 @@ pub(crate) mod tests {
         assert!(!writable, "transient sharing violation must not mark config writable");
         assert!(p.exists(), "locked config must not be renamed away");
         assert!(!dir.join("config.toml.bad").exists());
+    }
+
+    #[test]
+    fn save_cleans_up_pid_temp_file_on_success_and_rename_error() {
+        let dir = tempdir_in_target();
+        let p = dir.join("config.toml");
+        let c = Config { paused: true, ..Default::default() };
+        c.save(&p).unwrap();
+        assert_eq!(Config::load(&p), c);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files after save: {leftovers:?}");
+
+        // Rename over an existing directory fails; temp file must be removed.
+        let as_dir = dir.join("not-a-file");
+        std::fs::create_dir(&as_dir).unwrap();
+        assert!(c.save(&as_dir).is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files after failed save: {leftovers:?}");
     }
 }

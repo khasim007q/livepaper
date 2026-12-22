@@ -2,5 +2,6 @@ target/
 dist/
 .agents/
 .superpowers/
+docs/superpowers/
 .cargo/*
 !.cargo/config.toml

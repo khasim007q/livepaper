@@ -34,6 +34,7 @@ impl FrameTexture {
 pub struct DecodedFrame {
     pub pts_us: i64,
     pub duration_us: i64,
+    pub size: (u32, u32),
     pub tex: FrameTexture,
     /// Keeps the decoder's pooled surface from being reused while we hold the frame.
     _sample: Option<IMFSample>,
@@ -80,6 +81,13 @@ pub struct Decoder {
     pending: Option<DecodedFrame>,
     /// Full size of the decoder's output surface, padding included.
     surface: (u32, u32),
+    /// Default row stride from `MF_MT_DEFAULT_STRIDE`, used for 1D buffer fallback.
+    default_stride: Option<u32>,
+}
+
+fn media_stride(t: &IMFMediaType) -> Option<u32> {
+    let raw = unsafe { t.GetUINT32(&MF_MT_DEFAULT_STRIDE) }.ok()? as i32;
+    (raw > 0).then_some(raw as u32)
 }
 
 fn split(v: u64) -> (u32, u32) {
@@ -138,14 +146,19 @@ fn visible_size(t: &IMFMediaType) -> windows::core::Result<(u32, u32)> {
     Ok(full)
 }
 
-/// Largest even size that fits in `max` while keeping the aspect ratio; never upscales.
+/// Largest even size that fits in `max` while keeping the aspect ratio; never upscales
+/// (except rounding odd dimensions up by 1 so NV12 textures always have even dimensions).
 fn capped(native: (u32, u32), max: (u32, u32)) -> (u32, u32) {
+    let even_u32 = |v: u32| v.max(2).saturating_add(1) & !1;
     let (w, h) = native;
+    if w == 0 || h == 0 {
+        return (2, 2);
+    }
     if w <= max.0 && h <= max.1 {
-        return native;
+        return (even_u32(w), even_u32(h));
     }
     let s = (max.0 as f64 / w as f64).min(max.1 as f64 / h as f64);
-    let even = |v: f64| ((v.round() as u32).max(2) + 1) & !1;
+    let even = |v: f64| even_u32(v.round() as u32);
     (even(w as f64 * s), even(h as f64 * s))
 }
 
@@ -206,7 +219,9 @@ impl Decoder {
     fn base(reader: IMFSourceReader, path: DecodePath, size: (u32, u32), gpu: &Gpu) -> windows::core::Result<Decoder> {
         let pv = unsafe { reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION) };
         let duration_us = pv.map(|p| unsafe { p.Anonymous.Anonymous.Anonymous.uhVal } as i64 / 10).unwrap_or(0);
-        let surface = split(unsafe { reader.GetCurrentMediaType(VIDEO)?.GetUINT64(&MF_MT_FRAME_SIZE)? });
+        let cur = unsafe { reader.GetCurrentMediaType(VIDEO)? };
+        let surface = split(unsafe { cur.GetUINT64(&MF_MT_FRAME_SIZE)? });
+        let default_stride = media_stride(&cur);
         Ok(Decoder {
             reader,
             path,
@@ -218,6 +233,7 @@ impl Decoder {
             ring_next: 0,
             pending: None,
             surface,
+            default_stride,
         })
     }
 
@@ -237,7 +253,7 @@ impl Decoder {
         let unsupported = |e: windows::core::Error| DecodeError::Unsupported(e.message());
         let reader = open_reader(path, None).map_err(unsupported)?;
         let native_type = unsafe { reader.GetNativeMediaType(VIDEO, 0) }.map_err(unsupported)?;
-        let native = unsafe { native_type.GetUINT64(&MF_MT_FRAME_SIZE) }.map(split).map_err(unsupported)?;
+        let native = visible_size(&native_type).map_err(unsupported)?;
         let fps = unsafe { native_type.GetUINT64(&MF_MT_FRAME_RATE) }
             .map(split)
             .map(|(n, d)| if d > 0 { n as f64 / d as f64 } else { 0.0 })
@@ -311,6 +327,7 @@ impl Decoder {
                 let cur = unsafe { self.reader.GetCurrentMediaType(VIDEO)? };
                 self.size = visible_size(&cur)?;
                 self.surface = split(unsafe { cur.GetUINT64(&MF_MT_FRAME_SIZE)? });
+                self.default_stride = media_stride(&cur);
                 self.ring.clear();
             }
             let Some(sample) = sample else { continue }; // stream tick or gap
@@ -322,11 +339,16 @@ impl Decoder {
                 let tex = unsafe { ID3D11Texture2D::from_raw(raw) };
                 FrameTexture::Decoder { tex, index: unsafe { dx.GetSubresourceIndex()? } }
             } else {
-                FrameTexture::Uploaded(self.upload(&buffer)?)
+                let contiguous = if unsafe { sample.GetBufferCount()? } > 1 {
+                    unsafe { sample.ConvertToContiguousBuffer()? }
+                } else {
+                    buffer
+                };
+                FrameTexture::Uploaded(self.upload(&contiguous)?)
             };
             // A hardware frame is a slice of the decoder's texture pool: hold it until it is shown.
             let keep = matches!(tex, FrameTexture::Decoder { .. }).then_some(sample);
-            return Ok(Some(DecodedFrame { pts_us: ts / 10, duration_us, tex, _sample: keep }));
+            return Ok(Some(DecodedFrame { pts_us: ts / 10, duration_us, size: self.size, tex, _sample: keep }));
         }
     }
 
@@ -357,13 +379,33 @@ impl Decoder {
         self.ring_next = (self.ring_next + 1) % UPLOAD_RING;
         // NV12 is the luma rows followed by half as many interleaved chroma rows, at one pitch;
         // D3D11 reads the chroma plane right after the luma plane, so the buffer goes in as is.
-        let needed = |pitch: usize| pitch * h as usize * 3 / 2;
+        let needed = |pitch: usize| -> Option<usize> {
+            let rows = (h as usize).checked_add((h as usize).div_ceil(2))?;
+            pitch.checked_mul(rows)
+        };
         let too_small = || windows::core::Error::from_hresult(MF_E_BUFFERTOOSMALL);
         unsafe {
             if let Ok(b2) = buffer.cast::<IMF2DBuffer2>() {
                 let (mut scan0, mut pitch, mut start, mut len) = (std::ptr::null_mut(), 0i32, std::ptr::null_mut(), 0u32);
                 b2.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut scan0, &mut pitch, &mut start, &mut len)?;
-                let fits = pitch > 0 && scan0.offset_from(start) as usize + needed(pitch as usize) <= len as usize;
+                let fits = pitch > 0
+                    && (pitch as u32) >= w
+                    && !scan0.is_null()
+                    && !start.is_null()
+                    && (scan0 as usize) >= (start as usize)
+                    && needed(pitch as usize).is_some_and(|need| {
+                        let offset = (scan0 as usize) - (start as usize);
+                        offset.checked_add(need).is_some_and(|end| end <= len as usize)
+                    });
+                if fits {
+                    self.context.UpdateSubresource(&tex, 0, None, scan0 as _, pitch as u32, 0);
+                }
+                b2.Unlock2D()?;
+                fits.then_some(tex).ok_or_else(too_small)
+            } else if let Ok(b2) = buffer.cast::<IMF2DBuffer>() {
+                let (mut scan0, mut pitch) = (std::ptr::null_mut(), 0i32);
+                b2.Lock2D(&mut scan0, &mut pitch)?;
+                let fits = pitch > 0 && (pitch as u32) >= w && !scan0.is_null();
                 if fits {
                     self.context.UpdateSubresource(&tex, 0, None, scan0 as _, pitch as u32, 0);
                 }
@@ -372,9 +414,10 @@ impl Decoder {
             } else {
                 let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
                 buffer.Lock(&mut p, None, Some(&mut len))?;
-                let fits = needed(w as usize) <= len as usize;
+                let stride = self.default_stride.filter(|&s| s >= w).unwrap_or(w);
+                let fits = !p.is_null() && needed(stride as usize).is_some_and(|need| need <= len as usize);
                 if fits {
-                    self.context.UpdateSubresource(&tex, 0, None, p as _, w, 0);
+                    self.context.UpdateSubresource(&tex, 0, None, p as _, stride, 0);
                 }
                 buffer.Unlock()?;
                 fits.then_some(tex).ok_or_else(too_small)
@@ -661,5 +704,24 @@ pub(crate) mod tests {
         let bytes: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
         std::fs::write(&garbage, bytes).unwrap();
         assert!(matches!(Decoder::open(&garbage, &gpu, (1920, 1080), false), Err(DecodeError::Unsupported(_))));
+    }
+
+    #[test]
+    fn capped_always_returns_even_dimensions_for_odd_inputs() {
+        for (native, max) in [
+            ((321, 181), (1920, 1080)),
+            ((1, 1), (1920, 1080)),
+            ((1919, 1079), (1920, 1080)),
+            ((321, 181), (160, 160)),
+            ((1920, 1080), (1920, 1080)),
+            ((0, 0), (1920, 1080)),
+        ] {
+            let (w, h) = capped(native, max);
+            assert!(w >= 2 && w % 2 == 0, "odd/zero width {w} for {native:?} -> {max:?}");
+            assert!(h >= 2 && h % 2 == 0, "odd/zero height {h} for {native:?} -> {max:?}");
+        }
+        assert_eq!(capped((321, 181), (1920, 1080)), (322, 182));
+        assert_eq!(capped((1920, 1080), (1920, 1080)), (1920, 1080));
+        assert_eq!(capped((320, 180), (160, 160)), (160, 90));
     }
 }

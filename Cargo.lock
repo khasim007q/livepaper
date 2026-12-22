@@ -32,7 +32,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "livepaper"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "livepaper-core",
  "serde",
@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "livepaper-analyze"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "livepaper-core",
  "windows",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "livepaper-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",

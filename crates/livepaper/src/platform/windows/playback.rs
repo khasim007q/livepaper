@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIFactory2};
 use windows::Win32::System::Threading::*;
+use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 use windows::core::Interface;
 
 /// An HWND that may be handed to the playback thread.
@@ -161,6 +162,8 @@ impl Mon {
 
 struct Dec {
     decoder: Decoder,
+    /// Output cap this decoder was opened with (used to reopen software/WARP decoders if a larger monitor joins).
+    max_out: (u32, u32),
     clock: FrameClock,
     cur: Option<DecodedFrame>,
     next: Option<DecodedFrame>,
@@ -191,6 +194,15 @@ struct State {
     stats: StatsTable,
     notify: Box<dyn Fn(PlaybackEvent) + Send>,
     start: Instant,
+    occl_event: OwnedHandle,
+    occl_factory: Option<IDXGIFactory2>,
+    occl_cookie: Option<u32>,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.unregister_occlusion();
+    }
 }
 
 /// The largest monitor showing `file`: decoders scale CPU output down to this.
@@ -210,22 +222,25 @@ fn run(adapter: AdapterId, rx: Receiver<PlaybackCmd>, wake: Arc<OwnedHandle>, st
         Ok(t) => OwnedHandle(t),
         Err(_) => OwnedHandle(unsafe { CreateWaitableTimerW(None, false, None) }.expect("waitable timer")),
     };
-    // DXGI signals this event when a window's occlusion status changes.
-    let occl_event = OwnedHandle(unsafe { CreateEventW(None, false, false, None) }.expect("CreateEventW"));
-    let factory: Option<IDXGIFactory2> = st.gpu.device.cast::<IDXGIDevice>().ok().and_then(|d| unsafe { d.GetAdapter().ok()?.GetParent().ok() });
-    let occl_cookie = factory.as_ref().and_then(|f| unsafe { f.RegisterOcclusionStatusEvent(occl_event.0).ok() });
 
     'outer: loop {
         // Drain commands.
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
                 PlaybackCmd::Quit => break 'outer,
-                PlaybackCmd::Assign(list) => st.assign(list),
+                PlaybackCmd::Assign(list) => {
+                    st.assign(list);
+                    warp.store(st.gpu.kind == GpuKind::Warp, Ordering::Relaxed);
+                }
                 PlaybackCmd::SetPause { monitor_id, reasons } => st.set_pause(&monitor_id, reasons),
                 PlaybackCmd::DecoderCount(reply) => {
                     let _ = reply.send(st.decs.len());
                 }
             }
+        }
+        // Poll occlusion event every iteration so wake/timer signals never starve occlusion clears.
+        if unsafe { WaitForSingleObject(st.occl_event_handle(), 0) } == WAIT_OBJECT_0 {
+            st.clear_occluded();
         }
         let mut next_wake = st.step();
         if st.device_removed() {
@@ -233,6 +248,9 @@ fn run(adapter: AdapterId, rx: Receiver<PlaybackCmd>, wake: Arc<OwnedHandle>, st
             if st.recreate_gpu().is_ok() {
                 warp.store(st.gpu.kind == GpuKind::Warp, Ordering::Relaxed);
                 next_wake = st.step();
+            } else {
+                // Retry after 1 s rather than sleeping forever on a transient reset.
+                next_wake = Some(now_us(st.start).saturating_add(1_000_000));
             }
         }
         match next_wake {
@@ -247,25 +265,11 @@ fn run(adapter: AdapterId, rx: Receiver<PlaybackCmd>, wake: Arc<OwnedHandle>, st
                 let _ = CancelWaitableTimer(timer.0);
             },
         }
-        let handles = [wake.0, timer.0, occl_event.0];
+        let handles = [wake.0, timer.0, st.occl_event_handle()];
         let r = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-        if r.0 == WAIT_OBJECT_0.0 + 2 {
-            // Visibility may have returned: try presenting again.
-            let mut was_occluded = Vec::new();
-            for m in st.mons.values_mut() {
-                if m.occluded {
-                    was_occluded.push(m.file.clone());
-                }
-                m.occluded = false;
-            }
-            for f in was_occluded {
-                st.redraw_stills(Some(&f));
-            }
-            st.refresh_decoder_pauses();
+        if r.0 == WAIT_OBJECT_0.0 + 2 || unsafe { WaitForSingleObject(st.occl_event_handle(), 0) } == WAIT_OBJECT_0 {
+            st.clear_occluded();
         }
-    }
-    if let (Some(f), Some(c)) = (factory, occl_cookie) {
-        unsafe { f.UnregisterOcclusionStatus(c) };
     }
     // Remove our stats entries so the tray stops reporting these monitors.
     let ids: Vec<String> = st.mons.keys().cloned().collect();
@@ -278,7 +282,56 @@ fn run(adapter: AdapterId, rx: Receiver<PlaybackCmd>, wake: Arc<OwnedHandle>, st
 impl State {
     fn new(adapter: AdapterId, stats: StatsTable, notify: Box<dyn Fn(PlaybackEvent) + Send>) -> windows::core::Result<State> {
         let gpu = create_gpu(adapter)?;
-        Ok(State { adapter, gpu, mons: HashMap::new(), decs: HashMap::new(), stats, notify, start: Instant::now() })
+        let occl_event = OwnedHandle(unsafe { CreateEventW(None, false, false, None) }.expect("CreateEventW"));
+        let mut st = State {
+            adapter,
+            gpu,
+            mons: HashMap::new(),
+            decs: HashMap::new(),
+            stats,
+            notify,
+            start: Instant::now(),
+            occl_event,
+            occl_factory: None,
+            occl_cookie: None,
+        };
+        st.register_occlusion();
+        Ok(st)
+    }
+
+    fn occl_event_handle(&self) -> HANDLE {
+        self.occl_event.0
+    }
+
+    fn register_occlusion(&mut self) {
+        self.unregister_occlusion();
+        let factory: Option<IDXGIFactory2> =
+            self.gpu.device.cast::<IDXGIDevice>().ok().and_then(|d| unsafe { d.GetAdapter().ok()?.GetParent().ok() });
+        let cookie = factory.as_ref().and_then(|f| unsafe { f.RegisterOcclusionStatusEvent(self.occl_event.0).ok() });
+        if cookie.is_some() {
+            self.occl_factory = factory;
+            self.occl_cookie = cookie;
+        }
+    }
+
+    fn unregister_occlusion(&mut self) {
+        if let (Some(f), Some(c)) = (self.occl_factory.take(), self.occl_cookie.take()) {
+            unsafe { f.UnregisterOcclusionStatus(c) };
+        }
+    }
+
+    fn clear_occluded(&mut self) {
+        let mut was_occluded = Vec::new();
+        for m in self.mons.values_mut() {
+            if m.occluded {
+                was_occluded.push(m.file.clone());
+            }
+            m.occluded = false;
+        }
+        for f in was_occluded {
+            self.redraw_stills(Some(&f));
+        }
+        self.refresh_decoder_pauses();
     }
 
     /// True after a driver update, TDR or GPU reset: every resource on the device is dead.
@@ -292,13 +345,15 @@ impl State {
         let gpu = create_gpu(self.adapter)?;
         let mut list = Vec::new();
         let mut reasons = HashMap::new();
-        // Presenters and decoders hold the old device's resources: drop them first.
+        // Presenters, decoders and DXGI occlusion registrations hold old-device resources: drop them first.
+        self.unregister_occlusion();
         for (id, m) in self.mons.drain() {
             reasons.insert(id.clone(), m.reasons);
             list.push(Assignment { monitor_id: id, hwnd: m.hwnd, size: m.size, file: m.file, fit: m.fit });
         }
         self.decs.clear();
         self.gpu = gpu;
+        self.register_occlusion();
         self.assign_inner(list);
         for (id, r) in reasons {
             if let Some(m) = self.mons.get_mut(&id) {
@@ -355,18 +410,49 @@ impl State {
             }
         }
         for a in list {
-            let same_target = self.mons.get(&a.monitor_id).is_some_and(|m| m.hwnd == a.hwnd && m.size == a.size);
+            let same_target = self
+                .mons
+                .get(&a.monitor_id)
+                .is_some_and(|m| m.hwnd == a.hwnd && m.size == a.size && m.presenter.is_some());
             if same_target {
                 let m = self.mons.get_mut(&a.monitor_id).unwrap();
                 m.fit = a.fit;
                 if m.file != a.file {
                     m.file = a.file.clone();
                     m.reported_path = false;
+                    if let Some(p) = &mut m.presenter {
+                        p.clear_input_cache();
+                    }
                     m.stats.file_gen.fetch_add(1, Ordering::Relaxed);
                     *m.stats.file.write().unwrap_or_else(|e| e.into_inner()) = Some(a.file);
                 }
                 continue;
             }
+            // Same HWND with a new size: try in-place swap-chain resize first.
+            let resized_in_place = if let Some(m) = self.mons.get_mut(&a.monitor_id)
+                && m.hwnd == a.hwnd
+                && m.size != a.size
+                && let Some(p) = &mut m.presenter
+                && p.resize(a.size).is_ok()
+            {
+                m.size = a.size;
+                m.fit = a.fit;
+                if m.file != a.file {
+                    m.file = a.file.clone();
+                    m.reported_path = false;
+                    p.clear_input_cache();
+                    m.stats.file_gen.fetch_add(1, Ordering::Relaxed);
+                    *m.stats.file.write().unwrap_or_else(|e| e.into_inner()) = Some(a.file.clone());
+                }
+                true
+            } else {
+                false
+            };
+            if resized_in_place {
+                continue;
+            }
+            // Drop any old presenter for this monitor BEFORE creating a new flip-model swap chain on the same HWND.
+            let reasons = self.mons.remove(&a.monitor_id).map(|m| m.reasons).unwrap_or_default();
             let stats = self
                 .stats
                 .write()
@@ -380,21 +466,32 @@ impl State {
             let presenter = match Presenter::for_hwnd(&self.gpu, a.hwnd.0, a.size, false) {
                 Ok(p) => Some(p),
                 Err(e) => {
-                    if !self.device_removed() {
+                    let hwnd_alive = unsafe { IsWindow(Some(a.hwnd.0)).as_bool() };
+                    if !self.device_removed() && hwnd_alive {
                         (self.notify)(PlaybackEvent::Error { monitor_id: a.monitor_id.clone(), file: a.file.clone(), error: e.message() });
                     }
                     None
                 }
             };
-            let reasons = self.mons.get(&a.monitor_id).map(|m| m.reasons).unwrap_or_default();
             self.mons.insert(
                 a.monitor_id,
                 Mon { hwnd: a.hwnd, size: a.size, fit: a.fit, file: a.file, presenter, reasons, occluded: false, stats, reported_path: false },
             );
         }
-        // Close decoders no monitor uses; open new ones.
+        // Close decoders no monitor uses; reopen software/WARP decoders if a larger monitor joined.
         let wanted: HashSet<PathBuf> = self.mons.values().map(|m| m.file.clone()).collect();
-        self.decs.retain(|f, _| wanted.contains(f));
+        self.decs.retain(|f, d| {
+            if !wanted.contains(f) {
+                return false;
+            }
+            if d.decoder.path() != DecodePath::Hardware {
+                let new_max = max_out_for(&self.mons, f);
+                if new_max.0 > d.max_out.0 || new_max.1 > d.max_out.1 {
+                    return false;
+                }
+            }
+            true
+        });
         for file in wanted {
             if self.decs.contains_key(&file) {
                 continue;
@@ -402,11 +499,17 @@ impl State {
             let max_out = max_out_for(&self.mons, &file);
             match Decoder::open(&file, &self.gpu, max_out, false) {
                 Ok(decoder) => {
+                    for m in self.mons.values_mut().filter(|m| m.file == file) {
+                        if let Some(p) = &mut m.presenter {
+                            p.clear_input_cache();
+                        }
+                    }
                     let now = now_us(self.start);
                     self.decs.insert(
                         file.clone(),
                         Dec {
                             decoder,
+                            max_out,
                             clock: FrameClock::new(now),
                             cur: None,
                             next: None,
@@ -460,6 +563,12 @@ impl State {
         if let Some(m) = self.mons.get_mut(id) {
             let was_paused = m.paused();
             m.reasons = reasons;
+            if m.occluded && m.reasons.is_empty()
+                && let Some(p) = &m.presenter
+                && p.test_present() == PresentResult::Shown
+            {
+                m.occluded = false;
+            }
             m.stats.paused.store(m.paused(), Ordering::Relaxed);
             if was_paused && !m.paused() {
                 shown_again = Some(m.file.clone());
@@ -475,7 +584,7 @@ impl State {
     fn refresh_decoder_pauses(&mut self) {
         let now = now_us(self.start);
         for (file, d) in self.decs.iter_mut() {
-            let any_active = self.mons.values().any(|m| &m.file == file && !m.paused());
+            let any_active = self.mons.values().any(|m| &m.file == file && !m.paused() && m.presenter.is_some());
             if any_active && d.clock.is_paused() {
                 d.clock.resume(now);
                 if let Some(cur) = d.cur.as_ref() {
@@ -503,7 +612,9 @@ impl State {
     }
 
     fn step_decoder(&mut self, file: &Path) -> Option<i64> {
+        const MAX_DROPS_PER_STEP: u32 = 8;
         let start = self.start;
+        let mut drops = 0u32;
         loop {
             let d = self.decs.get_mut(file)?;
             if d.failed || d.clock.is_paused() || (d.is_static && d.static_shown) {
@@ -511,23 +622,34 @@ impl State {
             }
             if d.cur.is_none() {
                 d.cur = match d.read() {
-                    Ok(f) => f,
+                    Ok(Some(f)) => Some(f),
+                    Ok(None) => {
+                        self.fail_decoder(file, "video contains no frames".into());
+                        return None;
+                    }
                     Err(e) => {
                         self.fail_decoder(file, e.message());
                         return None;
                     }
                 };
-                d.cur.as_ref()?;
             }
             if d.next.is_none() && !d.is_static {
                 match d.read_ahead() {
                     Ok(()) => {}
                     Err(ReadAhead::CantRewind) => {
                         // Some containers can't seek: open the file again instead.
-                        let reopened = Decoder::open(file, &self.gpu, max_out_for(&self.mons, file), false).map_err(|e| e.to_string()).and_then(|dec| d.continue_with(dec).map_err(|e| e.message()));
+                        let max_out = max_out_for(&self.mons, file);
+                        let reopened = Decoder::open(file, &self.gpu, max_out, false)
+                            .map_err(|e| e.to_string())
+                            .and_then(|dec| d.continue_with(dec, max_out).map_err(|e| e.message()));
                         if let Err(e) = reopened {
                             self.fail_decoder(file, e);
                             return None;
+                        }
+                        for m in self.mons.values_mut().filter(|m| m.file == file) {
+                            if let Some(p) = &mut m.presenter {
+                                p.clear_input_cache();
+                            }
                         }
                     }
                     Err(ReadAhead::Read(e)) => {
@@ -537,7 +659,16 @@ impl State {
                 }
             }
             let cur_pts = d.cur.as_ref().unwrap().pts_us;
-            let next_pts = d.next.as_ref().map(|n| if d.next_wraps { d.seam_prev_pts + d.seam_dur_us } else { n.pts_us });
+            let fallback_step = d.typical_step_us.unwrap_or(MIN_STEP_US);
+            let next_pts = d.next.as_ref().map(|n| {
+                if d.next_wraps {
+                    d.seam_prev_pts.saturating_add(d.seam_dur_us)
+                } else if n.pts_us <= cur_pts {
+                    cur_pts.saturating_add(fallback_step)
+                } else {
+                    n.pts_us
+                }
+            });
             let now = now_us(start);
             if !d.anchored {
                 d.clock.anchor(now, cur_pts);
@@ -553,14 +684,19 @@ impl State {
                         m.stats.dropped.fetch_add(1, Ordering::Relaxed);
                         m.stats.loop_no.store(loop_no, Ordering::Relaxed);
                     }
+                    drops += 1;
+                    if drops >= MAX_DROPS_PER_STEP {
+                        return Some(now.saturating_add(MIN_STEP_US));
+                    }
                 }
                 FrameDecision::Present => {
                     let frame = d.cur.take().unwrap();
-                    let size = d.decoder.size();
+                    let size = frame.size;
                     let loop_no = d.loop_no;
                     if d.is_static {
                         d.static_shown = true;
                     }
+                    let can_track_occluded = self.occl_cookie.is_some();
                     let mut occluded_any = false;
                     for m in self.mons.values_mut().filter(|m| m.file == file && !m.paused()) {
                         let Some(p) = &mut m.presenter else { continue };
@@ -572,24 +708,37 @@ impl State {
                                 m.stats.presented.fetch_add(1, Ordering::Relaxed);
                             }
                             Ok(PresentResult::Occluded) => {
-                                m.occluded = true;
-                                occluded_any = true;
+                                if can_track_occluded {
+                                    m.occluded = true;
+                                    occluded_any = true;
+                                }
                             }
                             Err(_) => {}
                         }
                         m.stats.video_pos_us.store(frame.pts_us, Ordering::Relaxed);
                         m.stats.loop_no.store(loop_no, Ordering::Relaxed);
                     }
-                    let d = self.decs.get_mut(file)?;
-                    if d.is_static {
-                        // Keep the frame: it is the picture until something changes.
+                    let is_static = {
+                        let d = self.decs.get_mut(file)?;
                         d.cur = Some(frame);
-                        return None;
-                    }
-                    d.cur = Some(frame);
-                    d.advance();
+                        if !d.is_static {
+                            let was_wrap = d.next_wraps;
+                            d.advance();
+                            if !was_wrap
+                                && let Some(next_cur) = d.cur.as_ref()
+                                && next_cur.pts_us <= cur_pts
+                            {
+                                d.clock.anchor(now.saturating_add(fallback_step), next_cur.pts_us);
+                            }
+                        }
+                        d.is_static
+                    };
                     if occluded_any {
                         self.refresh_decoder_pauses();
+                    }
+                    if is_static {
+                        // Keep the frame: it is the picture until something changes.
+                        return None;
                     }
                 }
             }
@@ -670,8 +819,9 @@ impl Dec {
 
     /// Continues the loop from the start of a freshly opened `decoder` (for files
     /// that can't rewind), as if the old one had rewound.
-    fn continue_with(&mut self, decoder: Decoder) -> windows::core::Result<()> {
+    fn continue_with(&mut self, decoder: Decoder, max_out: (u32, u32)) -> windows::core::Result<()> {
         self.decoder = decoder;
+        self.max_out = max_out;
         self.frames_this_loop = 0;
         self.prev_pts_us = None;
         self.next = self.read()?;
@@ -931,5 +1081,16 @@ pub(crate) mod tests {
         let t = Instant::now();
         assert!(rig.handle.take().unwrap().quit_and_join(Duration::from_secs(2)));
         assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn recreate_gpu_re_registers_occlusion_event() {
+        let _mf = MfRuntime::start().unwrap();
+        let ms = monitors::enumerate().unwrap();
+        let primary = ms.iter().find(|m| m.primary).unwrap();
+        let mut st = State::new(primary.adapter, StatsTable::default(), Box::new(|_| {})).unwrap();
+        let had_cookie = st.occl_cookie.is_some();
+        st.recreate_gpu().unwrap();
+        assert_eq!(st.occl_cookie.is_some(), had_cookie, "occlusion registration must be restored after recreate_gpu");
     }
 }

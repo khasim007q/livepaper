@@ -50,22 +50,22 @@ pub fn fit_rects(src: (u32, u32), dst: (u32, u32), mode: FitMode) -> Option<(Rec
     Some(match mode {
         FitMode::Fill => {
             if src_wider {
-                let w = scaled(sh, dw, dh).min(sw);
+                let w = scaled(sh, dw, dh).clamp(1, sw);
                 let (l, r) = centered(sw, w);
                 (Rect { left: l, top: 0, right: r, bottom: sh as i32 }, full_dst)
             } else {
-                let h = scaled(sw, dh, dw).min(sh);
+                let h = scaled(sw, dh, dw).clamp(1, sh);
                 let (t, b) = centered(sh, h);
                 (Rect { left: 0, top: t, right: sw as i32, bottom: b }, full_dst)
             }
         }
         FitMode::Fit => {
             if src_wider {
-                let h = scaled(dw, sh, sw).min(dh);
+                let h = scaled(dw, sh, sw).clamp(1, dh);
                 let (t, b) = centered(dh, h);
                 (full_src, Rect { left: 0, top: t, right: dw as i32, bottom: b })
             } else {
-                let w = scaled(dh, sw, sh).min(dw);
+                let w = scaled(dh, sw, sh).clamp(1, dw);
                 let (l, r) = centered(dw, w);
                 (full_src, Rect { left: l, top: 0, right: r, bottom: dh as i32 })
             }
@@ -119,5 +119,16 @@ mod tests {
         assert!(r(-8, -8, 2568, 1408).contains_rect(&r(0, 0, 2560, 1392)));
         assert!(r(0, 0, 10, 10).contains_rect(&r(0, 0, 10, 10)));
         assert!(!r(0, 0, 10, 10).contains_rect(&r(0, 0, 11, 10)));
+    }
+
+    #[test]
+    fn extreme_aspect_ratios_never_produce_zero_rects() {
+        for (src, dst) in [((100_000, 1), (100, 100)), ((1, 100_000), (100, 100)), ((100, 100), (100_000, 1)), ((100, 100), (1, 100_000))] {
+            for mode in [FitMode::Fill, FitMode::Fit] {
+                let (s, d) = fit_rects(src, dst, mode).unwrap();
+                assert!(s.width() >= 1 && s.height() >= 1, "zero src rect {s:?} for {src:?} -> {dst:?} ({mode:?})");
+                assert!(d.width() >= 1 && d.height() >= 1, "zero dst rect {d:?} for {src:?} -> {dst:?} ({mode:?})");
+            }
+        }
     }
 }

@@ -78,8 +78,8 @@ pub fn parse_session_change(wparam: usize) -> Option<OsEvent> {
     match wparam as u32 {
         WTS_SESSION_LOCK => Some(OsEvent::Locked(true)),
         WTS_SESSION_UNLOCK => Some(OsEvent::Locked(false)),
-        WTS_CONSOLE_DISCONNECT => Some(OsEvent::ConsoleDisconnected(true)),
-        WTS_CONSOLE_CONNECT => Some(OsEvent::ConsoleDisconnected(false)),
+        WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => Some(OsEvent::ConsoleDisconnected(true)),
+        WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => Some(OsEvent::ConsoleDisconnected(false)),
         _ => None,
     }
 }
@@ -88,7 +88,7 @@ pub fn parse_session_change(wparam: usize) -> Option<OsEvent> {
 pub fn parse_power_broadcast(wparam: u32) -> Option<OsEvent> {
     match wparam {
         PBT_APMSUSPEND => Some(OsEvent::Suspended(true)),
-        PBT_APMRESUMEAUTOMATIC => Some(OsEvent::Suspended(false)),
+        PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => Some(OsEvent::Suspended(false)),
         _ => None,
     }
 }
@@ -239,5 +239,16 @@ mod tests {
         ];
         let unique: std::collections::HashSet<u32> = msgs.into_iter().collect();
         assert_eq!(unique.len(), msgs.len());
+    }
+
+    #[test]
+    fn remote_session_connect_and_disconnect() {
+        assert_eq!(parse_session_change(WTS_REMOTE_DISCONNECT as usize), Some(OsEvent::ConsoleDisconnected(true)));
+        assert_eq!(parse_session_change(WTS_REMOTE_CONNECT as usize), Some(OsEvent::ConsoleDisconnected(false)));
+    }
+
+    #[test]
+    fn resume_suspend_clears_suspended() {
+        assert_eq!(parse_power_broadcast(PBT_APMRESUMESUSPEND), Some(OsEvent::Suspended(false)));
     }
 }

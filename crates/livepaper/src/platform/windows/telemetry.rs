@@ -20,6 +20,7 @@ use windows::Win32::Foundation::{CloseHandle, FILETIME};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
 use windows::Win32::System::Performance::*;
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 use windows::core::w;
@@ -100,9 +101,11 @@ pub fn aggregate(values: &[(EngineInstance, f64)], our_pid: u32, dwm_pid: Option
         .collect()
 }
 
-/// PID of `dwm.exe`, from a process snapshot.
+/// PID of `dwm.exe` in the current Windows session, from a process snapshot.
 pub fn find_dwm_pid() -> Option<u32> {
     unsafe {
+        let mut our_session = 0u32;
+        let have_session = ProcessIdToSessionId(std::process::id(), &mut our_session).is_ok();
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
         let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
         let mut found = None;
@@ -110,8 +113,16 @@ pub fn find_dwm_pid() -> Option<u32> {
         while ok {
             let end = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
             if String::from_utf16_lossy(&e.szExeFile[..end]).eq_ignore_ascii_case("dwm.exe") {
-                found = Some(e.th32ProcessID);
-                break;
+                if have_session {
+                    let mut proc_session = 0u32;
+                    if ProcessIdToSessionId(e.th32ProcessID, &mut proc_session).is_ok() && proc_session == our_session {
+                        found = Some(e.th32ProcessID);
+                        break;
+                    }
+                } else {
+                    found = Some(e.th32ProcessID);
+                    break;
+                }
             }
             ok = Process32NextW(snap, &mut e).is_ok();
         }
@@ -308,8 +319,10 @@ fn sample_loop(mut writer: Writer<BufWriter<File>>, header: Header, stats: Stats
         let now = Instant::now();
         if next > now {
             std::thread::sleep(next - now);
+            next += INTERVAL;
+        } else {
+            next = now + INTERVAL;
         }
-        next += INTERVAL;
         if !pdh.collect() {
             continue;
         }

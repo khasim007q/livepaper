@@ -2,8 +2,8 @@
 
 cbuffer Crop : register(b0)
 {
-    float2 uv_offset;
-    float2 uv_scale;
+    float4 crop;     // (u0, v0, du, dv)
+    float4 uv_clamp; // (min_u, min_v, max_u, max_v)
 };
 
 struct V
@@ -18,19 +18,20 @@ V vs_main(uint id : SV_VertexID)
     V o;
     float2 t = float2((id << 1) & 2, id & 2);
     o.pos = float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
-    o.uv = uv_offset + t * uv_scale;
+    o.uv = crop.xy + t * crop.zw;
     return o;
 }
 
 SamplerState lin : register(s0);
-Texture2D<float> luma : register(t0);
-Texture2D<float2> chroma : register(t1);
+Texture2DArray<float> luma : register(t0);
+Texture2DArray<float2> chroma : register(t1);
 
 // NV12, BT.709 limited range -> RGB.
 float4 ps_nv12(V i) : SV_Target
 {
-    float y = (luma.Sample(lin, i.uv) - 16.0 / 255.0) * 1.164383;
-    float2 c = chroma.Sample(lin, i.uv) - 0.5;
+    float2 uv = clamp(i.uv, uv_clamp.xy, uv_clamp.zw);
+    float y = (luma.Sample(lin, float3(uv, 0)) - 16.0 / 255.0) * 1.164383;
+    float2 c = chroma.Sample(lin, float3(uv, 0)) - 0.5;
     float3 rgb = float3(y + 1.792741 * c.y,
                         y - 0.213249 * c.x - 0.532909 * c.y,
                         y + 2.112402 * c.x);

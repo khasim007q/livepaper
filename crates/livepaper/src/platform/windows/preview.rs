@@ -76,20 +76,22 @@ pub fn make_preview(video: &Path, cache_dir: &Path) -> Result<Made, String> {
 
 fn write_preview(video: &Path, out: &Path) -> windows::core::Result<(u32, u32)> {
     let (mut src, native, fps) = RgbReader::open(video, Some((PREVIEW_W, PREVIEW_H)))?;
-    // About 15 frames a second: every second frame of a 25 fps or faster video.
-    let step = if fps >= 25.0 { 2 } else { 1 };
+    // About 15 frames a second: scales cleanly for 30, 60 and 120 fps videos.
+    let step = ((fps / PREVIEW_FPS as f64).round() as u64).max(1);
     let frame_us = (1_000_000.0 / if fps > 0.0 { fps } else { 30.0 }) as i64;
     let mut frame = vec![0u8; src.frame_bytes()];
     let mut tile = vec![0u8; FRAME_BYTES];
     let mut writer = Mp4Writer::create(out, PREVIEW_W, PREVIEW_H, BITRATE)?;
     let (mut i, mut written) = (0u64, 0u32);
+    let mut first_pts: Option<i64> = None;
     while let Some(pts) = src.read(&mut frame)? {
-        if pts >= PREVIEW_SECONDS as i64 * 1_000_000 {
+        let rel_pts = pts.saturating_sub(*first_pts.get_or_insert(pts)).max(0);
+        if rel_pts >= PREVIEW_SECONDS as i64 * 1_000_000 {
             break;
         }
         if i % step == 0 {
             letterbox(&frame, src.size, &mut tile);
-            writer.write_frame(&tile, PREVIEW_W * 4, pts, frame_us * step as i64)?;
+            writer.write_frame(&tile, PREVIEW_W * 4, rel_pts, frame_us * step as i64)?;
             written += 1;
         }
         i += 1;
@@ -203,8 +205,7 @@ impl RgbReader {
 
     /// Fills `out` with the next frame and returns its time in µs, or `None` at the end.
     fn read(&mut self, out: &mut [u8]) -> windows::core::Result<Option<i64>> {
-        let row = self.size.0 as usize * 4;
-        let h = self.size.1 as usize;
+        let too_small = || windows::core::Error::from_hresult(MF_E_BUFFERTOOSMALL);
         loop {
             let (mut flags, mut ts, mut sample) = (0u32, 0i64, None);
             unsafe { self.reader.ReadSample(VIDEO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))? };
@@ -214,28 +215,90 @@ impl RgbReader {
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                 return Ok(None);
             }
+            if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                let cur = unsafe { self.reader.GetCurrentMediaType(VIDEO)? };
+                self.size = split(unsafe { cur.GetUINT64(&MF_MT_FRAME_SIZE)? });
+                self.stride = unsafe { cur.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
+                    .map(|s| s as i32)
+                    .unwrap_or(self.size.0 as i32 * 4);
+            }
             let Some(sample): Option<IMFSample> = sample else { continue };
+            let row = (self.size.0 as usize).checked_mul(4).ok_or_else(too_small)?;
+            let h = self.size.1 as usize;
+            let out_need = row.checked_mul(h).ok_or_else(too_small)?;
+            if out.len() < out_need {
+                return Err(too_small());
+            }
+            if h == 0 || row == 0 {
+                return Ok(Some(ts / 10));
+            }
             unsafe {
-                let buffer = sample.GetBufferByIndex(0)?;
-                if let Ok(b2) = buffer.cast::<IMF2DBuffer>() {
+                let buffer = if sample.GetBufferCount()? > 1 {
+                    sample.ConvertToContiguousBuffer()?
+                } else {
+                    sample.GetBufferByIndex(0)?
+                };
+                if let Ok(b2) = buffer.cast::<IMF2DBuffer2>() {
+                    let (mut scan0, mut pitch, mut start, mut len) = (std::ptr::null_mut(), 0i32, std::ptr::null_mut(), 0u32);
+                    b2.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut scan0, &mut pitch, &mut start, &mut len)?;
+                    let abs_pitch = pitch.unsigned_abs() as usize;
+                    let fits = !scan0.is_null()
+                        && !start.is_null()
+                        && (scan0 as usize) >= (start as usize)
+                        && abs_pitch >= row
+                        && (start as usize).checked_add(len as usize).is_some_and(|buf_end| {
+                            let s0 = scan0 as usize;
+                            let step_rows = (h - 1).checked_mul(abs_pitch);
+                            if pitch > 0 {
+                                step_rows
+                                    .and_then(|d| d.checked_add(row))
+                                    .and_then(|span| s0.checked_add(span))
+                                    .is_some_and(|end| end <= buf_end)
+                            } else {
+                                step_rows
+                                    .and_then(|back| s0.checked_sub(back))
+                                    .is_some_and(|min_addr| min_addr >= start as usize)
+                                    && s0.checked_add(row).is_some_and(|end| end <= buf_end)
+                            }
+                        });
+                    if fits {
+                        for y in 0..h {
+                            std::ptr::copy_nonoverlapping(scan0.offset(y as isize * pitch as isize), out[y * row..].as_mut_ptr(), row);
+                        }
+                    }
+                    b2.Unlock2D()?;
+                    if !fits {
+                        return Err(too_small());
+                    }
+                } else if let Ok(b2) = buffer.cast::<IMF2DBuffer>() {
                     // Lock2D gives the top row and a pitch that is negative for bottom-up images.
                     let (mut p, mut pitch) = (std::ptr::null_mut(), 0i32);
                     b2.Lock2D(&mut p, &mut pitch)?;
-                    for y in 0..h {
-                        std::ptr::copy_nonoverlapping(p.offset(y as isize * pitch as isize), out[y * row..].as_mut_ptr(), row);
+                    let fits = !p.is_null() && (pitch.unsigned_abs() as usize) >= row;
+                    if fits {
+                        for y in 0..h {
+                            std::ptr::copy_nonoverlapping(p.offset(y as isize * pitch as isize), out[y * row..].as_mut_ptr(), row);
+                        }
                     }
                     b2.Unlock2D()?;
+                    if !fits {
+                        return Err(too_small());
+                    }
                 } else {
                     let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
                     buffer.Lock(&mut p, None, Some(&mut len))?;
                     let pitch = self.stride.unsigned_abs() as usize;
-                    if pitch * h <= len as usize {
+                    let fits = !p.is_null() && pitch >= row && pitch.checked_mul(h).is_some_and(|need| need <= len as usize);
+                    if fits {
                         for y in 0..h {
                             let src_y = if self.stride < 0 { h - 1 - y } else { y };
                             std::ptr::copy_nonoverlapping(p.add(src_y * pitch), out[y * row..].as_mut_ptr(), row);
                         }
                     }
                     buffer.Unlock()?;
+                    if !fits {
+                        return Err(too_small());
+                    }
                 }
             }
             return Ok(Some(ts / 10));
@@ -373,5 +436,29 @@ mod tests {
         for _ in 0..(PREVIEW_FPS * PREVIEW_SECONDS + 5) {
             assert_eq!(r.next_frame().unwrap().len(), (PREVIEW_W * PREVIEW_H * 4) as usize);
         }
+    }
+
+    #[test]
+    fn nonzero_start_pts_generates_valid_preview() {
+        let _mf = MfRuntime::start().unwrap();
+        let d = dir("pv-offset-pts");
+        let v = d.join("offset.mp4");
+        let (w, h) = (320u32, 180u32);
+        let mut frame = vec![0u8; (w * h * 4) as usize];
+        for px in frame.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0, 0, 255, 255]); // red
+        }
+        let mut wr = Mp4Writer::create(&v, w, h, 1_000_000).unwrap();
+        let start_pts_us = 10_000_000i64; // 10 seconds (> PREVIEW_SECONDS)
+        for i in 0..45i64 {
+            wr.write_frame(&frame, w * 4, start_pts_us + i * 33_333, 33_333).unwrap();
+        }
+        wr.finish().unwrap();
+
+        let made = make_preview(&v, &d.join("cache")).unwrap();
+        assert_eq!(made.native, (w, h));
+        let dur = duration_us(&made.preview).unwrap();
+        assert!(dur > 500_000 && dur <= 4_100_000, "unexpected preview duration {dur}");
+        assert_eq!(first_frame(&made.preview).unwrap().len(), FRAME_BYTES);
     }
 }

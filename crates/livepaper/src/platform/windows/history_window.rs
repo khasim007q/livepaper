@@ -574,7 +574,7 @@ fn compute_layout(rc: RECT, dpi: u32, has_banner: bool) -> LayoutRects {
 
     // Card 2: TELEMETRY & HARDWARE
     let card2_top = card1.bottom + scale(14, dpi);
-    let card2_bottom = (footer_y - scale(14, dpi)).max(card2_top + scale(112, dpi));
+    let card2_bottom = (footer_y - scale(14, dpi)).max(card2_top);
     let card2 = RECT { left: m, top: card2_top, right: m + cw, bottom: card2_bottom };
     let card2_heading = rect_xywh(m + pad_x, card2_top + pad_y, inner_w, head_h);
     let telem_y = card2_heading.bottom + scale(10, dpi);
@@ -586,7 +586,7 @@ fn compute_layout(rc: RECT, dpi: u32, has_banner: bool) -> LayoutRects {
     let btn_telem_folder = rect_xywh((card2.right - pad_x - telem_fw).max(btn_telem_toggle.right + g), telem_y, telem_fw, bh);
     let card2_divider_y = telem_y + bh + scale(12, dpi);
     let hw_top = card2_divider_y + scale(10, dpi);
-    let hw_info = rect_xywh(m + pad_x, hw_top, inner_w, (card2.bottom - pad_y - hw_top).max(scale(32, dpi)));
+    let hw_info = rect_xywh(m + pad_x, hw_top, inner_w, (card2.bottom - pad_y - hw_top).max(0));
 
     LayoutRects {
         header,
@@ -1108,26 +1108,39 @@ fn apps_use_dark_theme() -> bool {
 
 fn create(work: Rect, snap: ManagerSnapshot, on_event: Box<dyn Fn(WindowEvent)>) -> windows::core::Result<()> {
     unsafe {
-        let icc = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES };
-        let _ = InitCommonControlsEx(&icc);
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
-        let sm_cx = GetSystemMetrics(SM_CXSMICON).max(16);
-        let sm_cy = GetSystemMetrics(SM_CYSMICON).max(16);
-        let h_icon_sm = LoadImageW(Some(instance), PCWSTR(1 as _), IMAGE_ICON, sm_cx, sm_cy, LR_DEFAULTCOLOR)
+        static REGISTER_CLASS: std::sync::Once = std::sync::Once::new();
+        REGISTER_CLASS.call_once(|| {
+            let icc = INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES,
+            };
+            let _ = InitCommonControlsEx(&icc);
+            let sm_cx = GetSystemMetrics(SM_CXSMICON).max(16);
+            let sm_cy = GetSystemMetrics(SM_CYSMICON).max(16);
+            let h_icon_sm = LoadImageW(
+                Some(instance),
+                PCWSTR(1 as _),
+                IMAGE_ICON,
+                sm_cx,
+                sm_cy,
+                LR_DEFAULTCOLOR | LR_SHARED,
+            )
             .map(|h| HICON(h.0))
             .unwrap_or_default();
-        let wc = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(wndproc),
-            hInstance: instance,
-            hIcon: LoadIconW(Some(instance), PCWSTR(1 as _)).unwrap_or_default(),
-            hIconSm: h_icon_sm,
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: CLASS,
-            ..Default::default()
-        };
-        RegisterClassExW(&wc); // fails harmlessly when already registered
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(wndproc),
+                hInstance: instance,
+                hIcon: LoadIconW(Some(instance), PCWSTR(1 as _)).unwrap_or_default(),
+                hIconSm: h_icon_sm,
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: CLASS,
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+        });
 
         let center = POINT { x: (work.left + work.right) / 2, y: (work.top + work.bottom) / 2 };
         let (mut dpi, mut dpi_y) = (96u32, 96u32);
@@ -1396,7 +1409,7 @@ fn apply_theme() {
     }
     rebuild_icons();
     unsafe {
-        let _ = InvalidateRect(Some(hwnd), None, true);
+        let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
     }
 }
 
@@ -1543,9 +1556,11 @@ fn sync_controls() {
         // 5. Settings controls
         set_text(c.update_status, &sync.update_status_text);
         set_text(c.btn_check_update, if sync.update_checking { "Checking…" } else { "Check for updates" });
+        let can_apply_update = sync.has_update_ready && !sync.update_checking;
         unsafe {
             let _ = EnableWindow(c.btn_check_update, !sync.update_checking);
-            let _ = EnableWindow(c.btn_apply_update, sync.has_update_ready);
+            let _ = EnableWindow(c.banner_apply, can_apply_update);
+            let _ = EnableWindow(c.btn_apply_update, can_apply_update);
         }
 
         // 6. Telemetry scope combobox & toggle button
@@ -1970,11 +1985,12 @@ unsafe fn blit_bitmap(dc: HDC, bm: HBITMAP, x: i32, y: i32, size: i32) {
 /// Double-buffered parent paint: draws canvas, seamless top header band with pixel-art icon
 /// & brand title, optional amber update banner card, framed Wallpapers canvas card (with 64 px
 /// empty-state pixel-art icon when empty), or Settings surface cards & footer hairline.
-fn paint(hwnd: HWND) {
+/// Returns `false` if `STATE` is absent or borrowed so `WM_PAINT` falls through to `DefWindowProcW`.
+fn paint(hwnd: HWND) -> bool {
     let Some((tab, empty, has_banner, dark, fonts, icons)) =
         with_state(|s| (s.tab, s.snap.items.is_empty(), s.snap.update_ready_version.is_some(), s.dark, s.fonts, s.icons))
     else {
-        return;
+        return false;
     };
     let t = Theme::for_mode(dark);
     unsafe {
@@ -1985,7 +2001,7 @@ fn paint(hwnd: HWND) {
         let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
         if w <= 0 || h <= 0 {
             let _ = EndPaint(hwnd, &ps);
-            return;
+            return true;
         }
         let dpi = GetDpiForWindow(hwnd).max(96);
         let l = compute_layout(rc, dpi, has_banner);
@@ -2061,6 +2077,7 @@ fn paint(hwnd: HWND) {
         let _ = DeleteDC(mem);
         let _ = EndPaint(hwnd, &ps);
     }
+    true
 }
 
 struct DrawSnapshot {
@@ -2342,6 +2359,22 @@ fn pick_selected() {
     }
 }
 
+/// Handles `IDOK` (Enter from `IsDialogMessage`): clicks the focused owner-drawn
+/// button/tab/checkbox if visible and enabled, otherwise picks the selected wallpaper.
+fn on_enter(focused: HWND) {
+    let is_owner_drawn = !focused.is_invalid()
+        && with_state(|s| s.c.owner_drawn().iter().any(|(h, _)| *h == focused)).unwrap_or(false);
+    if is_owner_drawn {
+        unsafe {
+            if IsWindowVisible(focused).as_bool() && IsWindowEnabled(focused).as_bool() {
+                let _ = SendMessageW(focused, BM_CLICK, None, None);
+            }
+        }
+    } else {
+        pick_selected();
+    }
+}
+
 fn remove_selected() {
     if let Some(f) = with_state(|s| s.c.list).and_then(selected_index).and_then(item_file) {
         post(WindowEvent::Remove(f));
@@ -2368,7 +2401,7 @@ fn context_menu(hwnd: HWND, at: LPARAM) {
     };
     unsafe {
         let mut pt = POINT { x: (at.0 & 0xFFFF) as i16 as i32, y: ((at.0 >> 16) & 0xFFFF) as i16 as i32 };
-        if at.0 == -1 {
+        if pt.x == -1 && pt.y == -1 {
             let mut r = RECT { left: LVIR_BOUNDS as i32, ..Default::default() };
             send(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize);
             pt = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
@@ -2441,8 +2474,21 @@ unsafe extern "system" fn btn_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, su
     unsafe {
         match msg {
             WM_MOUSEMOVE => {
-                if with_state(|s| s.hovered_btn) != Some(Some(ctrl_id)) {
-                    with_state(|s| s.hovered_btn = Some(ctrl_id));
+                if let Some(prev) = with_state(|s| {
+                    if s.hovered_btn != Some(ctrl_id) {
+                        Some(s.hovered_btn.replace(ctrl_id))
+                    } else {
+                        None
+                    }
+                })
+                .flatten()
+                {
+                    if let Some(prev_id) = prev
+                        && let Ok(parent) = GetParent(h)
+                        && let Ok(prev_hwnd) = GetDlgItem(Some(parent), prev_id)
+                    {
+                        invalidate(prev_hwnd);
+                    }
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: TME_LEAVE,
@@ -2454,10 +2500,12 @@ unsafe extern "system" fn btn_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, su
                 }
             }
             WM_MOUSELEAVE => {
-                if with_state(|s| s.hovered_btn) == Some(Some(ctrl_id)) {
-                    with_state(|s| s.hovered_btn = None);
-                    invalidate(h);
-                }
+                with_state(|s| {
+                    if s.hovered_btn == Some(ctrl_id) {
+                        s.hovered_btn = None;
+                    }
+                });
+                invalidate(h);
             }
             WM_ERASEBKGND => return LRESULT(1),
             WM_NCDESTROY => {
@@ -2544,7 +2592,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     }
                     ID_CLEAR if code == BN_CLICKED => emit(WindowEvent::Clear),
                     ID_PAUSE if code == BN_CLICKED => emit(WindowEvent::TogglePause),
-                    ID_BANNER_APPLY | ID_BTN_APPLY_UPDATE if code == BN_CLICKED => emit(WindowEvent::ApplyUpdate),
+                    ID_BANNER_APPLY | ID_BTN_APPLY_UPDATE if code == BN_CLICKED => {
+                        if with_state(|s| s.snap.update_ready_version.is_some() && !s.snap.update_checking) == Some(true) {
+                            emit(WindowEvent::ApplyUpdate);
+                        }
+                    }
                     ID_CHK_AUTOSTART if code == BN_CLICKED => {
                         if let Some((chk, next)) = with_state(|s| {
                             s.snap.autostart = !s.snap.autostart;
@@ -2583,7 +2635,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     ID_BTN_TELEM_FOLDER if code == BN_CLICKED => emit(WindowEvent::OpenTelemetryFolder),
                     ID_BTN_QUIT if code == BN_CLICKED => emit(WindowEvent::Quit),
                     // From IsDialogMessage: Enter and Esc.
-                    x if x == IDOK.0 => pick_selected(),
+                    x if x == IDOK.0 => on_enter(GetFocus()),
                     x if x == IDCANCEL.0 => close(),
                     _ => {}
                 }
@@ -2596,8 +2648,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
             }
             WM_PAINT => {
-                paint(hwnd);
-                return LRESULT(0);
+                if paint(hwnd) {
+                    return LRESULT(0);
+                }
             }
             WM_NOTIFY => {
                 let hdr = &*(lp.0 as *const NMHDR);
@@ -2644,7 +2697,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_GETMINMAXINFO => {
                 let mmi = &mut *(lp.0 as *mut MINMAXINFO);
                 let dpi = GetDpiForWindow(hwnd).max(96);
-                mmi.ptMinTrackSize = POINT { x: scale(700, dpi), y: scale(480, dpi) };
+                mmi.ptMinTrackSize = POINT { x: scale(700, dpi), y: scale(560, dpi) };
                 return LRESULT(0);
             }
             WM_DPICHANGED => {
@@ -3301,5 +3354,147 @@ mod tests {
         unsafe {
             let _ = DeleteObject(bm.into());
         }
+    }
+
+    #[test]
+    fn enter_on_focused_button_activates_control_not_pick_selected() {
+        let (log, cb) = recorder();
+        let its = items(3);
+        open(offscreen(), snapshot(Target::Monitor(1), its.clone(), HistoryView::List), false, cb).unwrap();
+        let h = hwnd().unwrap();
+        unsafe {
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        }
+
+        // Select item 1 in the ListView so pick_selected() would pick clip1.mp4 if invoked.
+        let list = child(ID_LISTVIEW);
+        let both = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
+        let st = LVITEMW { stateMask: both, state: both, ..Default::default() };
+        send(list, LVM_SETITEMSTATE, 1, &st as *const _ as isize);
+
+        // Enter on a focused visible/enabled button clicks that button instead of picking a wallpaper.
+        on_enter(child(ID_PAUSE));
+        pump(20);
+        assert!(log.borrow().contains(&WindowEvent::TogglePause), "{:?}", log.borrow());
+        assert!(!log.borrow().iter().any(|e| matches!(e, WindowEvent::Pick(_))), "{:?}", log.borrow());
+        log.borrow_mut().clear();
+
+        // Enter on Settings tab switches to Settings without picking a wallpaper.
+        on_enter(child(ID_TAB_SETTINGS));
+        pump(20);
+        assert!(is_visible(ID_CHK_AUTOSTART));
+        assert!(log.borrow().is_empty(), "{:?}", log.borrow());
+
+        // Enter on focused Settings checkbox toggles it instead of picking a wallpaper.
+        on_enter(child(ID_CHK_AUTOSTART));
+        pump(20);
+        assert!(log.borrow().contains(&WindowEvent::ToggleAutostart(true)), "{:?}", log.borrow());
+        assert!(!log.borrow().iter().any(|e| matches!(e, WindowEvent::Pick(_))), "{:?}", log.borrow());
+        log.borrow_mut().clear();
+
+        // Enter on a hidden Wallpapers button while on Settings does not fire it.
+        on_enter(child(ID_CLEAR));
+        pump(20);
+        assert!(log.borrow().is_empty(), "{:?}", log.borrow());
+
+        // Enter back to Wallpapers tab, then Enter on ListView picks the selected wallpaper.
+        on_enter(child(ID_TAB_WALLPAPERS));
+        assert!(is_visible(ID_LISTVIEW));
+        on_enter(list);
+        pump(20);
+        assert!(log.borrow().contains(&WindowEvent::Pick(its[1].file.clone())), "{:?}", log.borrow());
+        close();
+    }
+
+    #[test]
+    fn minimum_size_settings_layout_has_no_clipping_or_overlap() {
+        let (_log, cb) = recorder();
+        open(work(), snapshot(Target::Monitor(1), items(1), HistoryView::List), false, cb).unwrap();
+        let h = hwnd().unwrap();
+        let dpi = unsafe { GetDpiForWindow(h) }.max(96);
+        let mut mmi = MINMAXINFO::default();
+        send(h, WM_GETMINMAXINFO, 0, &mut mmi as *mut _ as isize);
+        assert_eq!(mmi.ptMinTrackSize.x, scale(700, dpi));
+        assert_eq!(mmi.ptMinTrackSize.y, scale(560, dpi));
+        close();
+
+        // Compute exact client rect for a 700x560 outer window at 96 DPI.
+        let mut chrome = RECT::default();
+        unsafe {
+            let _ = AdjustWindowRectEx(&mut chrome, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, false, WS_EX_CONTROLPARENT);
+        }
+        let client_rc = RECT {
+            left: 0,
+            top: 0,
+            right: 700 - (chrome.right - chrome.left),
+            bottom: 560 - (chrome.bottom - chrome.top),
+        };
+        for has_banner in [false, true] {
+            let l = compute_layout(client_rc, 96, has_banner);
+            assert!(l.card1.bottom < l.card2.top, "banner={has_banner}: card1 overlaps card2");
+            assert!(
+                l.card2.bottom <= l.footer_y - scale(14, 96),
+                "banner={has_banner}: card2.bottom={} > footer_y-14={}",
+                l.card2.bottom,
+                l.footer_y - scale(14, 96)
+            );
+            assert!(l.hw_info.top >= l.card2.top);
+            assert!(l.hw_info.bottom > l.hw_info.top, "banner={has_banner}: hw_info collapsed at min size");
+            assert!(l.hw_info.bottom <= l.card2.bottom, "banner={has_banner}: hw_info bleeds past card2");
+            assert!(l.hw_info.bottom < l.footer_y, "banner={has_banner}: hw_info overlaps footer");
+            assert!(l.btn_quit.top >= l.footer_y);
+            assert!(l.btn_quit.bottom <= client_rc.bottom, "banner={has_banner}: btn_quit clipped below client rect");
+            assert!(l.btn_quit.right <= client_rc.right);
+            assert!(l.card2.right <= client_rc.right);
+            assert!(l.hw_info.right <= l.card2.right);
+        }
+
+        // Even below minimum height, card2 and hw_info never overlap the footer or bleed out of card2.
+        let tiny = RECT { left: 0, top: 0, right: 680, bottom: 420 };
+        let l = compute_layout(tiny, 96, true);
+        assert!(l.card2.bottom <= l.footer_y - scale(14, 96));
+        assert!(l.hw_info.bottom <= l.card2.bottom);
+        assert!(l.hw_info.bottom >= l.hw_info.top);
+    }
+
+    #[test]
+    fn apply_update_buttons_disabled_while_update_checking() {
+        let (log, cb) = recorder();
+        let mut snap = snapshot(Target::Monitor(1), items(1), HistoryView::List);
+        snap.update_ready_version = Some("0.3.0".into());
+        snap.update_checking = true;
+        open(work(), snap.clone(), false, cb).unwrap();
+
+        unsafe {
+            assert!(!IsWindowEnabled(child(ID_BANNER_APPLY)).as_bool());
+            assert!(!IsWindowEnabled(child(ID_BTN_APPLY_UPDATE)).as_bool());
+            assert!(!IsWindowEnabled(child(ID_BTN_CHECK_UPDATE)).as_bool());
+        }
+        send(child(ID_BANNER_APPLY), BM_CLICK, 0, 0);
+        send(child(ID_BTN_APPLY_UPDATE), BM_CLICK, 0, 0);
+        assert!(log.borrow().is_empty(), "{:?}", log.borrow());
+
+        snap.update_checking = false;
+        update(snap);
+        unsafe {
+            assert!(IsWindowEnabled(child(ID_BANNER_APPLY)).as_bool());
+            assert!(IsWindowEnabled(child(ID_BTN_APPLY_UPDATE)).as_bool());
+            assert!(IsWindowEnabled(child(ID_BTN_CHECK_UPDATE)).as_bool());
+        }
+        close();
+    }
+
+    #[test]
+    fn paint_returns_false_when_state_is_absent_or_borrowed() {
+        assert!(!paint(HWND::default()));
+        let (_log, cb) = recorder();
+        open(work(), snapshot(Target::Monitor(1), items(1), HistoryView::List), false, cb).unwrap();
+        let h = hwnd().unwrap();
+        STATE.with(|s| {
+            let _guard = s.borrow_mut();
+            assert!(!paint(h));
+        });
+        close();
+        assert!(!paint(HWND::default()));
     }
 }

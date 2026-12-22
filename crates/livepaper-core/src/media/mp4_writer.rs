@@ -2,6 +2,7 @@
 
 use super::wide;
 use std::path::Path;
+use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::PCWSTR;
 
@@ -56,7 +57,18 @@ impl Mp4Writer {
     /// Tries hardware encoding first and falls back to Windows' software encoder.
     /// Requires a [`super::MfRuntime`] on this thread.
     pub fn create(path: &Path, width: u32, height: u32, bitrate: u32) -> windows::core::Result<Mp4Writer> {
-        let (w, h) = (width + (width & 1), height + (height & 1));
+        if width == 0 || height == 0 {
+            return Err(windows::core::Error::from_hresult(E_INVALIDARG));
+        }
+        let Some(w) = width.checked_add(width & 1) else {
+            return Err(windows::core::Error::from_hresult(E_INVALIDARG));
+        };
+        let Some(h) = height.checked_add(height & 1) else {
+            return Err(windows::core::Error::from_hresult(E_INVALIDARG));
+        };
+        if w.checked_mul(4).and_then(|row| row.checked_mul(h)).is_none() {
+            return Err(windows::core::Error::from_hresult(E_INVALIDARG));
+        }
         let (writer, stream) = match open(path, w, h, bitrate, true) {
             Ok(x) => x,
             Err(_) => {
@@ -69,6 +81,9 @@ impl Mp4Writer {
 
     /// Writes one top-down BGRA frame of the size given to `create` (before padding).
     pub fn write_frame(&mut self, bgra: &[u8], stride: u32, pts_us: i64, duration_us: i64) -> windows::core::Result<()> {
+        if stride == 0 {
+            return Err(windows::core::Error::from_hresult(E_INVALIDARG));
+        }
         let row = (self.width * 4) as usize;
         let len = row * self.height as usize;
         unsafe {
@@ -131,5 +146,20 @@ mod tests {
         w.finish().unwrap();
         let d = duration_us(&p).unwrap();
         assert!((d - 600_000).abs() <= 40_000, "duration {d}");
+    }
+
+    #[test]
+    fn rejects_zero_dimensions_overflow_and_zero_stride() {
+        let _mf = MfRuntime::start().unwrap();
+        let dir = tempdir_in_target();
+        assert!(Mp4Writer::create(&dir.join("z1.mp4"), 0, 64, 1_000_000).is_err());
+        assert!(Mp4Writer::create(&dir.join("z2.mp4"), 64, 0, 1_000_000).is_err());
+        assert!(Mp4Writer::create(&dir.join("ov.mp4"), u32::MAX, 64, 1_000_000).is_err());
+
+        let p = dir.join("stride.mp4");
+        let frame = vec![0u8; 64 * 64 * 4];
+        let mut w = Mp4Writer::create(&p, 64, 64, 1_000_000).unwrap();
+        let err = w.write_frame(&frame, 0, 0, 33_333).unwrap_err();
+        assert_eq!(err.code(), E_INVALIDARG);
     }
 }

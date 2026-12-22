@@ -258,7 +258,7 @@ crates/
   livepaper-core/     shared code: config, history, paths, frame clock, fit maths,
                       the telemetry format, update verification, Media Foundation helpers, the icon
   livepaper-analyze/  the analyzer (livepaper-analyze.exe)
-docs/                 design, plans, build decisions, verification, optimization report
+docs/                 build decisions, verification, optimization report
 installer/            Inno Setup per-user Windows installer (livepaper.iss)
 scripts/              PE import checker (check-pe-imports.ps1) & Windows E2E suite (e2e-windows.ps1)
 .github/workflows/    CI pipeline (ci.yml) & automated Windows release pipeline (release.yml)

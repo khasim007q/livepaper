@@ -189,7 +189,8 @@ pub fn enumerate() -> windows::core::Result<Vec<MonitorInfo>> {
     let gdi = gdi_monitors();
     let mut raws = Vec::new();
     for p in active_paths()? {
-        let (Some(src), Some(target)) = (source_name(&p), target_path(&p)) else { continue };
+        let Some(src) = source_name(&p) else { continue };
+        let target = target_path(&p).unwrap_or_default();
         let Some(g) = gdi.get(&src) else { continue };
         let rr = p.targetInfo.refreshRate;
         let refresh_hz = if rr.Denominator == 0 {

@@ -10,7 +10,7 @@
 ;     -> updates silently and relaunches livepaper.exe (opens Manager Window)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.1"
+  #define MyAppVersion "0.2.2"
 #endif
 
 #define MyAppName "Livepaper"
@@ -211,12 +211,6 @@ begin
   Result := '';
 end;
 
-function InitializeUninstall(): Boolean;
-begin
-  StopRunningLivepaper();
-  Result := True;
-end;
-
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
@@ -227,7 +221,11 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  if CurUninstallStep = usPostUninstall then
+  if CurUninstallStep = usUninstall then
+  begin
+    StopRunningLivepaper();
+  end
+  else if CurUninstallStep = usPostUninstall then
   begin
     { Always remove the per-user startup entry even if it was toggled on later
       from inside Livepaper rather than during initial setup. }

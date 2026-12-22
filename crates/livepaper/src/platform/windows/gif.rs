@@ -4,7 +4,8 @@
 
 use livepaper_core::media::{Mp4Writer, sha256_file};
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::GENERIC_READ;
+use std::sync::atomic::{AtomicU64, Ordering};
+use windows::Win32::Foundation::{E_INVALIDARG, GENERIC_READ};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -62,6 +63,9 @@ fn delay_us(cs: u32) -> i64 {
     cs as i64 * 10_000
 }
 
+const MAX_GIF_DIM: u32 = 8192;
+static PART_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Decodes and composites every frame, calling `emit(canvas_bgra, pts_us, duration_us)`.
 fn composite_frames(gif: &Path, mut emit: impl FnMut(&[u8], u32, u32, i64, i64) -> Result<(), GifError>) -> Result<(), GifError> {
     let f = factory().map_err(GifError::Decode)?;
@@ -82,6 +86,9 @@ fn composite_frames(gif: &Path, mut emit: impl FnMut(&[u8], u32, u32, i64, i64) 
         ),
         Err(_) => (fw, fh),
     };
+    if w == 0 || h == 0 || w > MAX_GIF_DIM || h > MAX_GIF_DIM {
+        return Err(GifError::Decode(windows::core::Error::from_hresult(E_INVALIDARG)));
+    }
     let stride = w as usize * 4;
     let mut canvas = vec![0u8; stride * h as usize];
     let mut pts = 0i64;
@@ -94,6 +101,9 @@ fn composite_frames(gif: &Path, mut emit: impl FnMut(&[u8], u32, u32, i64, i64) 
         let disposal = get("/grctlext/Disposal").unwrap_or(0);
         let (mut iw, mut ih) = (0u32, 0u32);
         unsafe { frame.GetSize(&mut iw, &mut ih) }.map_err(GifError::Decode)?;
+        if iw == 0 || ih == 0 || iw > MAX_GIF_DIM || ih > MAX_GIF_DIM {
+            return Err(GifError::Decode(windows::core::Error::from_hresult(E_INVALIDARG)));
+        }
         let conv = unsafe { f.CreateFormatConverter() }.map_err(GifError::Decode)?;
         unsafe { conv.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom) }
             .map_err(GifError::Decode)?;
@@ -102,12 +112,12 @@ fn composite_frames(gif: &Path, mut emit: impl FnMut(&[u8], u32, u32, i64, i64) 
 
         let saved = (disposal == 3).then(|| canvas.clone());
         for y in 0..ih {
-            let cy = top + y;
+            let Some(cy) = top.checked_add(y) else { break };
             if cy >= h {
                 break;
             }
             for x in 0..iw {
-                let cx = left + x;
+                let Some(cx) = left.checked_add(x) else { break };
                 if cx >= w {
                     break;
                 }
@@ -124,9 +134,9 @@ fn composite_frames(gif: &Path, mut emit: impl FnMut(&[u8], u32, u32, i64, i64) 
         match disposal {
             2 => {
                 // Restore to background: clear this frame's area to black.
-                for y in top..(top + ih).min(h) {
+                for y in top..top.saturating_add(ih).min(h) {
                     let a = y as usize * stride + left.min(w) as usize * 4;
-                    let b = y as usize * stride + (left + iw).min(w) as usize * 4;
+                    let b = y as usize * stride + left.saturating_add(iw).min(w) as usize * 4;
                     canvas[a..b].fill(0);
                 }
             }
@@ -146,11 +156,12 @@ pub fn convert_gif(gif: &Path, cache_dir: &Path) -> Result<PathBuf, GifError> {
         return Ok(out);
     }
     std::fs::create_dir_all(cache_dir).map_err(GifError::Io)?;
-    let part = cache_dir.join(format!("{hash}.mp4.part"));
+    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let part = cache_dir.join(format!("{hash}.{}.{seq}.mp4.part", std::process::id()));
     let mut writer: Option<Mp4Writer> = None;
     let result = composite_frames(gif, |canvas, w, h, pts, dur| {
         if writer.is_none() {
-            let bitrate = (w * h * 4).max(1_000_000);
+            let bitrate = ((w as u64) * (h as u64) * 4).clamp(1_000_000, 50_000_000) as u32;
             writer = Some(Mp4Writer::create(&part, w, h, bitrate).map_err(GifError::Encode)?);
         }
         writer.as_mut().unwrap().write_frame(canvas, w * 4, pts, dur).map_err(GifError::Encode)
@@ -164,7 +175,13 @@ pub fn convert_gif(gif: &Path, cache_dir: &Path) -> Result<PathBuf, GifError> {
         let _ = std::fs::remove_file(&part);
         return Err(e);
     }
-    std::fs::rename(&part, &out).map_err(GifError::Io)?;
+    if let Err(e) = std::fs::rename(&part, &out) {
+        let _ = std::fs::remove_file(&part);
+        if out.exists() {
+            return Ok(out);
+        }
+        return Err(GifError::Io(e));
+    }
     Ok(out)
 }
 

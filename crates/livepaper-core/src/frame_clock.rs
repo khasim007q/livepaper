@@ -47,7 +47,7 @@ pub fn seam_duration_us(reported_last_dur_us: i64, typical_step_us: Option<i64>)
 /// Files saved from web players often start at a non-zero timestamp, so the end
 /// time alone would add a pause at every loop seam.
 pub fn loop_span(first_pts_us: Option<i64>, last_end_us: i64, container_us: i64) -> i64 {
-    let span = last_end_us - first_pts_us.unwrap_or(0);
+    let span = last_end_us.saturating_sub(first_pts_us.unwrap_or(0));
     if first_pts_us.is_some() && last_end_us > 0 && span > 0 {
         span.max(MIN_LOOP_US)
     } else {
@@ -78,12 +78,12 @@ impl FrameClock {
     }
 
     pub fn due_us(&self, pts_us: i64) -> i64 {
-        self.base_us + pts_us
+        self.base_us.saturating_add(pts_us)
     }
 
     pub fn decide(&self, now_us: i64, pts_us: i64, next_pts_us: Option<i64>) -> FrameDecision {
         let due = self.due_us(pts_us);
-        if now_us < due - EARLY_TOLERANCE_US {
+        if now_us < due.saturating_sub(EARLY_TOLERANCE_US) {
             FrameDecision::WaitUntil(due)
         } else if next_pts_us.is_some_and(|n| now_us >= self.due_us(n)) {
             FrameDecision::Drop
@@ -107,12 +107,12 @@ impl FrameClock {
     }
 
     pub fn wrap(&mut self, duration_us: i64) {
-        self.base_us += duration_us;
+        self.base_us = self.base_us.saturating_add(duration_us);
     }
 
     /// Anchors the clock so that `pts_us` is due at exactly `due_us`.
     pub fn anchor(&mut self, due_us: i64, pts_us: i64) {
-        self.base_us = due_us - pts_us;
+        self.base_us = due_us.saturating_sub(pts_us);
     }
 
     /// Wraps seamlessly from the last frame (`prev_pts_us`) held for `seam_dur_us`
@@ -132,7 +132,7 @@ impl FrameClock {
     /// Resumes so playback continues from the position it was paused at.
     pub fn resume(&mut self, now_us: i64) {
         if let Some(at) = self.paused_at.take() {
-            self.base_us += now_us - at;
+            self.base_us = self.base_us.saturating_add(now_us.saturating_sub(at));
         }
     }
 
@@ -260,5 +260,30 @@ mod tests {
         assert_eq!(c.due_us(5_000_000), 1_500_000);
         // Normal frame due 33 ms ahead is left untouched.
         assert!(!c.resync_after_resume(1_500_000, 5_033_333));
+    }
+
+    #[test]
+    fn extreme_pts_never_overflow() {
+        let mut c = FrameClock::new(1_000_000);
+        assert_eq!(c.due_us(i64::MAX), i64::MAX);
+        assert_eq!(c.decide(0, i64::MAX, Some(i64::MAX)), FrameDecision::WaitUntil(i64::MAX));
+        assert_eq!(c.decide(0, i64::MIN, None), FrameDecision::Present);
+
+        c.anchor(1_000_000, i64::MIN);
+        assert_eq!(c.due_us(0), i64::MAX);
+        c.wrap(i64::MAX);
+        assert_eq!(c.due_us(0), i64::MAX);
+
+        c.anchor(0, i64::MAX);
+        c.pause(i64::MIN);
+        c.resume(i64::MAX);
+        assert_eq!(c.due_us(0), i64::MAX.saturating_add(0i64.saturating_sub(i64::MAX)));
+
+        let mut c2 = FrameClock::new(i64::MIN);
+        assert_eq!(c2.decide(i64::MIN, 0, None), FrameDecision::Present);
+        c2.wrap(i64::MIN);
+        assert_eq!(c2.due_us(i64::MIN), i64::MIN);
+
+        assert_eq!(loop_span(Some(i64::MIN), i64::MAX, 0), i64::MAX);
     }
 }

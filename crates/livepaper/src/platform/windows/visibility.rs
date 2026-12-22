@@ -14,12 +14,12 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW, MonitorFromWindow};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::{QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::BOOL;
+use windows::core::{BOOL, w};
 
 const WS_EX_LAYERED_: u32 = 0x0008_0000;
 const WS_EX_TRANSPARENT_: u32 = 0x0000_0020;
@@ -60,6 +60,26 @@ pub fn is_covering_candidate(w: &WindowSnapshot) -> bool {
 /// a 1–2 px edge strip on the monitor, which a maximized window does not cover.
 const COVER_TOLERANCE_PX: i32 = 2;
 
+fn expanded(rect: Rect, tol: i32) -> Rect {
+    Rect {
+        left: rect.left.saturating_sub(tol),
+        top: rect.top.saturating_sub(tol),
+        right: rect.right.saturating_add(tol),
+        bottom: rect.bottom.saturating_add(tol),
+    }
+}
+
+/// True when `fg` is a real foreground covering candidate whose bounds cover
+/// `monitor_bounds` within `COVER_TOLERANCE_PX`. Guards `SHQueryUserNotificationState`
+/// (`QUNS_BUSY` / `QUNS_RUNNING_D3D_FULL_SCREEN`) against false pauses when the
+/// desktop, taskbar, overlays, Livepaper itself, or a small window is foreground.
+pub fn is_fullscreen_candidate(fg: &WindowSnapshot, monitor_bounds: Rect) -> bool {
+    is_covering_candidate(fg)
+        && fg.rect.width() > 0
+        && fg.rect.height() > 0
+        && expanded(fg.rect, COVER_TOLERANCE_PX).contains_rect(&monitor_bounds)
+}
+
 /// Monitors (by id) whose work area is covered (within 2 px on each edge) by one candidate window.
 pub fn covered_monitors(windows: &[WindowSnapshot], monitors: &[(String, Rect)]) -> HashSet<String> {
     let mut out = HashSet::new();
@@ -67,14 +87,9 @@ pub fn covered_monitors(windows: &[WindowSnapshot], monitors: &[(String, Rect)])
         if w.rect.width() <= 0 || w.rect.height() <= 0 {
             continue;
         }
-        let expanded = Rect {
-            left: w.rect.left.saturating_sub(COVER_TOLERANCE_PX),
-            top: w.rect.top.saturating_sub(COVER_TOLERANCE_PX),
-            right: w.rect.right.saturating_add(COVER_TOLERANCE_PX),
-            bottom: w.rect.bottom.saturating_add(COVER_TOLERANCE_PX),
-        };
+        let rect = expanded(w.rect, COVER_TOLERANCE_PX);
         for (id, work) in monitors {
-            if expanded.contains_rect(work) {
+            if rect.contains_rect(work) {
                 out.insert(id.clone());
             }
         }
@@ -82,32 +97,69 @@ pub fn covered_monitors(windows: &[WindowSnapshot], monitors: &[(String, Rect)])
     out
 }
 
-/// Snapshots every top-level window, topmost first.
+fn snapshot_window(h: HWND) -> Option<WindowSnapshot> {
+    if h.is_invalid() {
+        return None;
+    }
+    unsafe {
+        let visible = IsWindowVisible(h).as_bool();
+        if !visible {
+            return None; // skip cheaply: most top-level windows are hidden
+        }
+        let ex_style = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+        if ex_style & WS_EX_LAYERED_ != 0 {
+            let mut alpha = 0u8;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            if GetLayeredWindowAttributes(h, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+                && (flags.0 & LWA_ALPHA.0) != 0
+                && alpha == 0
+            {
+                return None;
+            }
+        }
+        let mut rc = RECT::default();
+        if DwmGetWindowAttribute(
+            h,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rc as *mut RECT as _,
+            size_of::<RECT>() as u32,
+        )
+        .is_err()
+        {
+            let _ = GetWindowRect(h, &mut rc);
+        }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as _, size_of::<u32>() as u32);
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(h, &mut buf);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        Some(WindowSnapshot {
+            rect: Rect { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom },
+            visible,
+            minimized: IsIconic(h).as_bool(),
+            cloaked: cloaked != 0,
+            ex_style,
+            class: String::from_utf16_lossy(&buf[..n.max(0) as usize]),
+            ours: pid == std::process::id(),
+        })
+    }
+}
+
+/// Snapshots every top-level window above the desktop icon host, topmost first.
 pub fn snapshot_windows() -> Vec<WindowSnapshot> {
     unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
         let out = unsafe { &mut *(lp.0 as *mut Vec<WindowSnapshot>) };
-        unsafe {
-            let visible = IsWindowVisible(h).as_bool();
-            if !visible {
-                return BOOL(1); // skip cheaply: most top-level windows are hidden
+        if let Some(snap) = snapshot_window(h) {
+            // Stop at the desktop icon host (Progman/WorkerW owning SHELLDLL_DefView):
+            // during Win+D (Show Desktop), Explorer raises it above all other windows,
+            // so nothing below it in Z-order can cover the wallpaper.
+            if matches!(snap.class.as_str(), "Progman" | "WorkerW")
+                && unsafe { FindWindowExW(Some(h), None, w!("SHELLDLL_DefView"), None) }.is_ok()
+            {
+                return BOOL(0);
             }
-            let mut rc = RECT::default();
-            let _ = GetWindowRect(h, &mut rc);
-            let mut cloaked = 0u32;
-            let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as _, 4);
-            let mut buf = [0u16; 64];
-            let n = GetClassNameW(h, &mut buf);
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(h, Some(&mut pid));
-            out.push(WindowSnapshot {
-                rect: Rect { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom },
-                visible,
-                minimized: IsIconic(h).as_bool(),
-                cloaked: cloaked != 0,
-                ex_style: GetWindowLongW(h, GWL_EXSTYLE) as u32,
-                class: String::from_utf16_lossy(&buf[..n.max(0) as usize]),
-                ours: pid == std::process::id(),
-            });
+            out.push(snap);
         }
         BOOL(1)
     }
@@ -134,6 +186,14 @@ pub fn fullscreen_app_monitor() -> Option<String> {
         let mut mi = MONITORINFOEXW { monitorInfo: MONITORINFO { cbSize: size_of::<MONITORINFOEXW>() as u32, ..Default::default() }, ..Default::default() };
         if !GetMonitorInfoW(mon, &mut mi as *mut _ as *mut MONITORINFO).as_bool() {
             return None;
+        }
+        if state != QUNS_PRESENTATION_MODE {
+            let fg_snap = snapshot_window(fg)?;
+            let rc = mi.monitorInfo.rcMonitor;
+            let monitor_bounds = Rect { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom };
+            if !is_fullscreen_candidate(&fg_snap, monitor_bounds) {
+                return None;
+            }
         }
         let end = mi.szDevice.iter().position(|&c| c == 0).unwrap_or(mi.szDevice.len());
         Some(String::from_utf16_lossy(&mi.szDevice[..end]))
@@ -372,5 +432,42 @@ mod tests {
         assert!(covered_monitors(&[win(r(0, 0, 2560, 1437))], &mon).is_empty());
         // 10 px gap does not count as covered.
         assert!(covered_monitors(&[win(r(0, 0, 2560, 1430))], &mon).is_empty());
+    }
+
+    #[test]
+    fn fullscreen_candidate_rejects_desktop_shell_overlays_ours_and_small_windows() {
+        let bounds = r(0, 0, 2560, 1440);
+
+        for shell_class in ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+            let mut w = win(bounds);
+            w.class = shell_class.into();
+            assert!(!is_fullscreen_candidate(&w, bounds), "{shell_class} must not trigger fullscreen pause");
+        }
+
+        let mut nvidia_overlay = win(bounds);
+        nvidia_overlay.class = "CEF-OSC-WIDGET".into();
+        nvidia_overlay.ex_style = WS_EX_NOACTIVATE_ | WS_EX_TOOLWINDOW_;
+        assert!(!is_fullscreen_candidate(&nvidia_overlay, bounds), "overlay must not trigger fullscreen pause");
+
+        let mut ours = win(bounds);
+        ours.ours = true;
+        assert!(!is_fullscreen_candidate(&ours, bounds), "Livepaper window must not trigger fullscreen pause");
+
+        let small = win(r(100, 100, 1380, 820));
+        assert!(!is_fullscreen_candidate(&small, bounds), "small window must not trigger fullscreen pause");
+
+        let empty = win(r(0, 0, 0, 0));
+        assert!(!is_fullscreen_candidate(&empty, bounds), "zero-size window must not trigger fullscreen pause");
+    }
+
+    #[test]
+    fn fullscreen_candidate_accepts_real_fullscreen_within_tolerance() {
+        let bounds = r(0, 0, 2560, 1440);
+        // Exact exclusive/borderless fullscreen match.
+        assert!(is_fullscreen_candidate(&win(bounds), bounds));
+        // Within 2 px tolerance on all edges.
+        assert!(is_fullscreen_candidate(&win(r(2, 2, 2558, 1438)), bounds));
+        // 3 px short is not fullscreen.
+        assert!(!is_fullscreen_candidate(&win(r(0, 0, 2560, 1437)), bounds));
     }
 }

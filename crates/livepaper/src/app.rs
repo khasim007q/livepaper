@@ -60,6 +60,9 @@ const TIMER_ICON: usize = 5;
 const TIMER_UPDATE: usize = 6;
 const UPDATE_INITIAL_DELAY_MS: u32 = 30_000;
 const UPDATE_POLL_MS: u32 = 6 * 60 * 60 * 1000;
+/// Retry registering the tray icon if Explorer's notification area wasn't ready yet.
+const TIMER_TRAY: usize = 7;
+const TRAY_RETRY_MS: u32 = 2_000;
 
 /// Tray notifications (NOTIFYICON_VERSION_4): left click / keyboard select.
 const NIN_SELECT: u32 = WM_USER;
@@ -188,8 +191,35 @@ fn preview_source(e: &RecentEntry) -> &Path {
     e.plays.as_deref().unwrap_or(&e.file)
 }
 
+/// True if any topology-affecting monitor field changed (ignoring `work` and
+/// `refresh_hz`, which change on taskbar resize and Dynamic Refresh Rate laptops
+/// without needing windows or playback threads rebuilt).
+fn topology_changed(old: &[MonitorInfo], new: &[MonitorInfo]) -> bool {
+    if old.len() != new.len() {
+        return true;
+    }
+    old.iter().zip(new.iter()).any(|(a, b)| {
+        a.id != b.id
+            || a.gdi_name != b.gdi_name
+            || a.rect != b.rect
+            || a.primary != b.primary
+            || a.adapter != b.adapter
+            || a.number != b.number
+    })
+}
+
+/// Filters `(monitor_id, generation)` pairs from a completed async GIF conversion,
+/// keeping only monitors whose current `assign_gen` still matches.
+fn filter_fresh_monitors(stamped: Vec<(String, u64)>, current: &HashMap<String, u64>) -> Vec<String> {
+    stamped
+        .into_iter()
+        .filter(|(id, g)| current.get(id).copied() == Some(*g))
+        .map(|(id, _)| id)
+        .collect()
+}
+
 struct GifDone {
-    monitor_ids: Vec<String>,
+    monitors: Vec<(String, u64)>,
     gif: PathBuf,
     result: Result<PathBuf, String>,
 }
@@ -220,11 +250,15 @@ pub struct App {
     /// What each monitor's thread was last told, so unchanged reasons aren't resent.
     sent: HashMap<String, PauseReasons>,
     trimmed: bool,
+    trim_armed: bool,
     visibility: Option<Visibility>,
     os: Option<OsNotifications>,
     events: Arc<Mutex<VecDeque<PlaybackEvent>>>,
     gif_tx: Sender<GifDone>,
     gif_rx: Receiver<GifDone>,
+    /// Per-monitor assignment generation: incremented on every file change or clear
+    /// so stale async GIF conversions don't overwrite newer choices.
+    assign_gen: HashMap<String, u64>,
     preview_tx: Sender<PreviewDone>,
     preview_rx: Receiver<PreviewDone>,
     /// History entries waiting for a preview: (entry file, video to preview). One at a time.
@@ -233,6 +267,7 @@ pub struct App {
     update_tx: Sender<updater::UpdateOutcome>,
     update_rx: Receiver<updater::UpdateOutcome>,
     update_checking: bool,
+    updates_cleaned: bool,
     update_status_text: String,
     update_ready_version: Option<String>,
     /// Files that failed this session; not retried until chosen again.
@@ -259,6 +294,7 @@ thread_local! {
 enum AppEvent {
     Topology,
     TopologyTimer,
+    WorkAreaChanged,
     Os(OsEvent),
     Visibility,
     ThemeChanged,
@@ -274,6 +310,7 @@ fn apply_event(a: &mut App, e: AppEvent) {
     match e {
         AppEvent::Topology => a.on_topology_changed(),
         AppEvent::TopologyTimer => a.rebuild_after_topology_change(),
+        AppEvent::WorkAreaChanged => a.on_work_area_changed(),
         AppEvent::Os(e) => a.on_os_event(e),
         AppEvent::Visibility => a.on_visibility(),
         AppEvent::ThemeChanged => a.tray.set_theme_icon(tray::taskbar_is_light()),
@@ -283,7 +320,15 @@ fn apply_event(a: &mut App, e: AppEvent) {
         AppEvent::UpdateEvent => a.on_update_events(),
         AppEvent::TaskbarCreated => {
             // Explorer restarted: re-add the icon; its desktop windows are new too.
-            a.tray.add();
+            if a.tray.add() {
+                unsafe {
+                    let _ = KillTimer(Some(a.hwnd), TIMER_TRAY);
+                }
+            } else {
+                unsafe {
+                    SetTimer(Some(a.hwnd), TIMER_TRAY, TRAY_RETRY_MS, None);
+                }
+            }
             a.on_topology_changed();
         }
         AppEvent::Shutdown => a.shutdown(),
@@ -352,11 +397,13 @@ pub fn run(background: bool) -> windows::core::Result<()> {
         suspended: false,
         sent: HashMap::new(),
         trimmed: false,
+        trim_armed: false,
         visibility: None,
         os: None,
         events: Arc::new(Mutex::new(VecDeque::new())),
         gif_tx,
         gif_rx,
+        assign_gen: HashMap::new(),
         preview_tx,
         preview_rx,
         preview_queue: VecDeque::new(),
@@ -364,6 +411,7 @@ pub fn run(background: bool) -> windows::core::Result<()> {
         update_tx,
         update_rx,
         update_checking: false,
+        updates_cleaned: false,
         update_status_text: format!("Version {} — Up to date", updater::current_version()),
         update_ready_version: None,
         failed: HashSet::new(),
@@ -423,6 +471,9 @@ impl App {
         }
         unsafe {
             SetTimer(Some(self.hwnd), TIMER_UPDATE, UPDATE_INITIAL_DELAY_MS, None);
+            if !self.tray.is_added() {
+                SetTimer(Some(self.hwnd), TIMER_TRAY, TRAY_RETRY_MS, None);
+            }
         }
         self.update_tooltip();
     }
@@ -529,19 +580,31 @@ impl App {
         }
 
         // 2. Create windows for monitors that need one.
+        if self.host.is_some_and(|h| unsafe { !IsWindow(Some(h.worker)).as_bool() }) {
+            self.host = None;
+        }
         if !wanted.is_empty() && self.host.is_none() {
             self.host = desktop::attach().ok();
         }
         if let Some(host) = self.host {
+            let mut create_failed = false;
             for (id, rect) in &wanted {
-                if !self.windows.contains_key(id)
-                    && let Ok(w) = desktop::create_monitor_window(&host, *rect)
-                {
-                    self.windows.insert(id.clone(), (w, *rect));
+                if !self.windows.contains_key(id) {
+                    match desktop::create_monitor_window(&host, *rect) {
+                        Ok(w) => {
+                            self.windows.insert(id.clone(), (w, *rect));
+                        }
+                        Err(_) => {
+                            create_failed = true;
+                        }
+                    }
                 }
             }
+            if create_failed {
+                self.host = None;
+            }
         }
-        if !wanted.is_empty() && self.host.is_none() {
+        if !wanted.keys().all(|id| self.windows.contains_key(id)) {
             unsafe {
                 SetTimer(Some(self.hwnd), TIMER_TOPOLOGY, ATTACH_RETRY_MS, None);
             }
@@ -626,11 +689,13 @@ impl App {
         let playing_ids: Vec<&String> = self.windows.keys().collect();
         let all_paused = !playing_ids.is_empty() && playing_ids.iter().all(|id| !self.reasons_for(id).is_empty());
         unsafe {
-            if all_paused && !self.trimmed {
+            if all_paused && !self.trimmed && !self.trim_armed {
                 SetTimer(Some(self.hwnd), TIMER_TRIM, TRIM_AFTER_MS, None);
+                self.trim_armed = true;
             } else if !all_paused {
                 let _ = KillTimer(Some(self.hwnd), TIMER_TRIM);
                 self.trimmed = false;
+                self.trim_armed = false;
             }
         }
     }
@@ -640,6 +705,10 @@ impl App {
             let _ = KillTimer(Some(self.hwnd), TIMER_SETTLE);
             let _ = K32EmptyWorkingSet(GetCurrentProcess());
         }
+        if !self.updates_cleaned && !self.update_checking {
+            self.updates_cleaned = true;
+            updater::cleanup_obsolete(&paths::updates_dir());
+        }
     }
 
     fn on_trim_timer(&mut self) {
@@ -648,6 +717,15 @@ impl App {
             let _ = K32EmptyWorkingSet(GetCurrentProcess());
         }
         self.trimmed = true;
+        self.trim_armed = false;
+    }
+
+    fn on_tray_timer(&mut self) {
+        if self.shut_down || self.tray.ensure_added() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_TRAY);
+            }
+        }
     }
 
     /// Re-checks which monitors are covered by a window or a fullscreen app.
@@ -656,8 +734,8 @@ impl App {
         let snaps = visibility::snapshot_windows();
         let works: Vec<(String, Rect)> = self.monitors.iter().map(|m| (m.id.clone(), m.work)).collect();
         let covered = visibility::covered_monitors(&snaps, &works);
-        visibility::set_covered(!covered.is_empty());
         let fullscreen = visibility::fullscreen_app_monitor();
+        visibility::set_covered(!covered.is_empty() || fullscreen.is_some());
         for m in &self.monitors {
             let r = self.reasons.entry(m.id.clone()).or_default();
             r.set(PauseReasons::COVERED, covered.contains(&m.id));
@@ -814,6 +892,9 @@ impl App {
     }
 
     fn apply_staged_update(&mut self) {
+        if self.update_checking || self.shut_down {
+            return;
+        }
         match updater::launch_staged_installer(&paths::updates_dir(), false) {
             Ok(true) => self.shutdown(),
             Ok(false) => {
@@ -892,9 +973,19 @@ impl App {
         self.refresh_manager_window();
     }
 
+    fn bump_assign_gen(&mut self, id: &str) -> u64 {
+        let g = self.assign_gen.entry(id.to_owned()).or_insert(0);
+        *g = g.wrapping_add(1);
+        *g
+    }
+
     /// Points the given monitors at `file` (converting GIFs first).
     fn set_file(&mut self, ids: Vec<String>, file: PathBuf) {
+        if self.shut_down {
+            return;
+        }
         self.failed.remove(&file);
+        let stamped: Vec<(String, u64)> = ids.iter().map(|id| (id.clone(), self.bump_assign_gen(id))).collect();
         if is_gif(&file) {
             self.tray.notify("Livepaper", CONVERTING_TEXT);
             let tx = self.gif_tx.clone();
@@ -902,7 +993,7 @@ impl App {
             std::thread::spawn(move || {
                 let _mf = livepaper_core::media::MfRuntime::start();
                 let result = gif::convert_gif(&file, &paths::cache_dir()).map_err(|e| e.to_string());
-                let _ = tx.send(GifDone { monitor_ids: ids, gif: file, result });
+                let _ = tx.send(GifDone { monitors: stamped, gif: file, result });
                 let h = hwnd;
                 unsafe {
                     let _ = PostMessageW(Some(h.0), WM_GIF_DONE, WPARAM(0), LPARAM(0));
@@ -916,6 +1007,10 @@ impl App {
     /// Points the monitors at a playable `file` and puts it first in the history. For a GIF,
     /// `file` is its converted MP4 and `gif` the file the user chose.
     fn assign(&mut self, ids: Vec<String>, file: &Path, gif: Option<&Path>) {
+        if self.shut_down {
+            return;
+        }
+        self.failed.remove(file);
         for id in ids {
             self.cfg.monitor_entry(&id).file = Some(file.to_owned());
         }
@@ -929,8 +1024,15 @@ impl App {
 
     fn on_gif_done(&mut self) {
         while let Ok(d) = self.gif_rx.try_recv() {
+            if self.shut_down {
+                continue;
+            }
+            let fresh_ids = filter_fresh_monitors(d.monitors, &self.assign_gen);
+            if fresh_ids.is_empty() {
+                continue;
+            }
             match d.result {
-                Ok(mp4) => self.assign(d.monitor_ids, &mp4, Some(&d.gif)),
+                Ok(mp4) => self.assign(fresh_ids, &mp4, Some(&d.gif)),
                 Err(e) => self.tray.notify("Livepaper", &couldnt_convert_text(&file_name(&d.gif), &e)),
             }
         }
@@ -973,6 +1075,20 @@ impl App {
         }
     }
 
+    fn on_work_area_changed(&mut self) {
+        if self.shut_down {
+            return;
+        }
+        if let Ok(fresh) = monitors::enumerate() {
+            for m in &mut self.monitors {
+                if let Some(updated) = fresh.iter().find(|f| f.id == m.id) {
+                    m.work = updated.work;
+                }
+            }
+        }
+        self.on_visibility();
+    }
+
     /// Re-reads monitors, re-finds Explorer's desktop window and rebuilds every
     /// monitor window, then lets [`App::apply`] start, stop and re-assign threads.
     fn rebuild_after_topology_change(&mut self) {
@@ -985,8 +1101,22 @@ impl App {
         let monitors = monitors::enumerate().unwrap_or_default();
         let host = desktop::attach().ok();
         let alive = self.windows.values().all(|(w, _)| unsafe { IsWindow(Some(*w)).as_bool() });
+        let mut plan = plan_assignments(&monitors, &self.cfg);
+        for list in plan.values_mut() {
+            list.retain(|(_, f, _)| f.exists() && !self.failed.contains(f));
+        }
+        let all_wanted_have_windows = plan.values().flatten().all(|(m, _, _)| self.windows.contains_key(&m.id));
+        let origin_ok = self.host.map(|h| h.origin) == host.map(|h| h.origin);
         let worker = |h: Option<desktop::DesktopHost>| h.map(|h| h.worker.0 as isize);
-        if !needs_rebuild(&self.monitors, &monitors, worker(self.host), worker(host), alive) {
+        let rebuild = needs_rebuild(&[], &[], worker(self.host), worker(host), alive && all_wanted_have_windows && origin_ok)
+            || topology_changed(&self.monitors, &monitors);
+        if !rebuild {
+            if self.monitors != monitors {
+                // Only non-topology fields (work area or DRR refresh_hz) changed:
+                // update metadata in place and re-evaluate visibility/UI without restarting videos.
+                self.monitors = monitors;
+                self.on_visibility();
+            }
             return; // e.g. a USB device was plugged in: nothing to redo
         }
         // Detach every window from its thread before destroying it.
@@ -999,9 +1129,12 @@ impl App {
             desktop::destroy_monitor_window(w);
         }
         self.monitors = monitors;
-        self.host = host;
         if had_windows {
+            // Repaint BEFORE attaching so SPI_SETDESKWALLPAPER cannot invalidate our new WorkerW.
             desktop::repaint_wallpaper();
+            self.host = desktop::attach().ok();
+        } else {
+            self.host = host;
         }
         self.apply();
         self.on_visibility();
@@ -1181,6 +1314,7 @@ impl App {
                 let ids = history_ids(&target, &self.monitors);
                 if !ids.is_empty() {
                     for id in ids {
+                        self.bump_assign_gen(&id);
                         self.cfg.monitor_entry(&id).file = None;
                     }
                     self.save();
@@ -1210,13 +1344,18 @@ impl App {
         }
     }
 
-    /// Applies `file` to the monitors the window currently targets.
-    fn pick_from_history(&mut self, file: PathBuf) {
-        let Some(target) = history_window::target() else { return };
-        let ids = history_ids(&target, &self.monitors);
+    /// Applies `file` to the monitors identified by `target`.
+    fn pick_for_target(&mut self, target: &Target, file: PathBuf) {
+        let ids = history_ids(target, &self.monitors);
         if !ids.is_empty() {
             self.set_file(ids, file);
         }
+    }
+
+    /// Applies `file` to the monitors the window currently targets.
+    fn pick_from_history(&mut self, file: PathBuf) {
+        let Some(target) = history_window::target() else { return };
+        self.pick_for_target(&target, file);
     }
 
     fn handle(&mut self, cmd: MenuCmd) -> Option<PendingUi> {
@@ -1233,6 +1372,7 @@ impl App {
             }
             MenuCmd::Clear(n) => {
                 if let Some(id) = self.monitor_by_number(n).map(|m| m.id.clone()) {
+                    self.bump_assign_gen(&id);
                     self.cfg.monitor_entry(&id).file = None;
                     self.save();
                     self.apply();
@@ -1269,12 +1409,14 @@ impl App {
             return;
         }
         self.shut_down = true;
+        self.trim_armed = false;
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_UPDATE);
             let _ = KillTimer(Some(self.hwnd), TIMER_TOPOLOGY);
             let _ = KillTimer(Some(self.hwnd), TIMER_TRIM);
             let _ = KillTimer(Some(self.hwnd), TIMER_SETTLE);
             let _ = KillTimer(Some(self.hwnd), TIMER_ICON);
+            let _ = KillTimer(Some(self.hwnd), TIMER_TRAY);
         }
         history_window::close();
         self.stop_recording();
@@ -1344,7 +1486,7 @@ fn on_window_event(hwnd: HWND, ev: WindowEvent) {
                 Target::All => "Choose a video for all monitors".to_owned(),
             };
             if let Some(file) = tray::choose_file(history_window::hwnd().unwrap_or(hwnd), &title) {
-                with_app(|a| a.pick_from_history(file));
+                with_app(|a| a.pick_for_target(&target, file));
             }
         }
         ev => {
@@ -1401,6 +1543,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
+            if wp.0 == SPI_SETWORKAREA.0 as usize {
+                deliver(AppEvent::WorkAreaChanged);
+            }
             let area = if lp.0 != 0 { unsafe { windows::core::PCWSTR(lp.0 as *const u16).to_string().unwrap_or_default() } } else { String::new() };
             if area == "ImmersiveColorSet" {
                 deliver(AppEvent::ThemeChanged);
@@ -1456,6 +1601,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER if wp.0 == TIMER_UPDATE => {
             with_app(|a| a.on_update_timer());
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_TRAY => {
+            with_app(|a| a.on_tray_timer());
             LRESULT(0)
         }
         WM_TIMER if wp.0 == TIMER_TOPOLOGY => {
@@ -1693,5 +1842,56 @@ mod tests {
             cell.borrow().as_ref().unwrap(),
             &vec![AppEvent::TaskbarCreated, AppEvent::Shutdown]
         );
+    }
+
+    #[test]
+    fn topology_changed_ignores_work_area_and_refresh_hz_only() {
+        let base = vec![mon("A", 1), mon("B", 2)];
+
+        // Changing work area (taskbar resize/auto-hide) or DRR refresh_hz must NOT trigger rebuild.
+        let mut metadata_only = base.clone();
+        metadata_only[0].work.bottom = 1040;
+        metadata_only[1].refresh_hz = 120;
+        assert!(!topology_changed(&base, &metadata_only));
+
+        // Changing geometry, id, primary flag, adapter, gdi_name, number, or count MUST trigger rebuild.
+        let mut resized = base.clone();
+        resized[0].rect.right = 2560;
+        assert!(topology_changed(&base, &resized));
+
+        let mut reordered = base.clone();
+        reordered[0].number = 2;
+        assert!(topology_changed(&base, &reordered));
+
+        let mut moved_gpu = base.clone();
+        moved_gpu[1].adapter = AdapterId(2);
+        assert!(topology_changed(&base, &moved_gpu));
+
+        assert!(topology_changed(&base, &base[..1]));
+    }
+
+    #[test]
+    fn filter_fresh_monitors_drops_stale_gif_conversions() {
+        let mut current = HashMap::new();
+        current.insert("m1".to_owned(), 2u64); // m1 was changed/cleared after GIF started at gen 1
+        current.insert("m2".to_owned(), 1u64); // m2 is still waiting on GIF gen 1
+
+        let fresh = filter_fresh_monitors(vec![("m1".into(), 1), ("m2".into(), 1), ("m3".into(), 1)], &current);
+        assert_eq!(fresh, vec!["m2".to_string()]);
+    }
+
+    #[test]
+    fn work_area_changed_event_queues_while_app_is_busy() {
+        let cell: RefCell<Option<Vec<AppEvent>>> = RefCell::new(Some(Vec::new()));
+        let queue = RefCell::new(VecDeque::new());
+        let apply = |v: &mut Vec<AppEvent>, e: AppEvent| v.push(e);
+        {
+            let _busy = cell.borrow_mut();
+            queue.borrow_mut().push_back(AppEvent::WorkAreaChanged);
+            drain_into(&cell, &queue, apply);
+        }
+        assert!(cell.borrow().as_ref().unwrap().is_empty());
+        drain_into(&cell, &queue, apply);
+        assert_eq!(cell.borrow().as_ref().unwrap(), &vec![AppEvent::WorkAreaChanged]);
     }
 }
